@@ -21,8 +21,8 @@ from pathlib import Path
 import requests
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
-SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"]
-GEMINI_KEY = os.environ["GEMINI_API_KEY"]
+SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
+GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
 JOB_ID = os.environ["JOB_ID"]
 COOKIES_FILE = os.environ.get("COOKIES_FILE") or None
 
@@ -72,6 +72,17 @@ def sb_get_job():
         headers=_sb_headers(),
         timeout=30,
     )
+    if r.status_code in (401, 403):
+        kind = (
+            "secret key (sb_secret_)" if SERVICE_KEY.startswith("sb_secret_")
+            else "PUBLISHABLE key (sb_publishable_) - wrong key!" if SERVICE_KEY.startswith("sb_publishable_")
+            else "legacy JWT key" if SERVICE_KEY.startswith("eyJ")
+            else "unknown key format"
+        )
+        raise SystemExit(
+            f"Supabase rejected the key (HTTP {r.status_code}). Secret SUPABASE_SERVICE_ROLE_KEY looks like: {kind}. "
+            f"Response: {r.text[:300]}"
+        )
     r.raise_for_status()
     rows = r.json()
     if not rows:

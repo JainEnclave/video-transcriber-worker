@@ -7,7 +7,8 @@
 //   APP_PIN       the PIN that opens the app
 //   GITHUB_TOKEN  fine-grained token with Actions: Read and write on the worker repo
 //   GITHUB_REPO   JainEnclave/video-transcriber-worker
-// SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase automatically.
+// SUPABASE_URL and the server key (SUPABASE_SECRET_KEYS / SUPABASE_SERVICE_ROLE_KEY)
+// are provided by Supabase automatically.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -24,11 +25,22 @@ const json = (body: unknown, status = 200) =>
     headers: { ...cors, "Content-Type": "application/json" },
   });
 
-const db = createClient(
-  Deno.env.get("SUPABASE_URL")!,
-  Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!,
-  { auth: { persistSession: false } },
-);
+// New projects: secret keys arrive as a JSON dictionary (SUPABASE_SECRET_KEYS).
+// Older projects: the legacy SUPABASE_SERVICE_ROLE_KEY. Use whichever exists.
+function serverKey(): string {
+  try {
+    const keys = JSON.parse(Deno.env.get("SUPABASE_SECRET_KEYS") ?? "{}");
+    const k = keys["default"] ?? Object.values(keys)[0];
+    if (typeof k === "string" && k) return k;
+  } catch {
+    /* fall through */
+  }
+  return Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+}
+
+const db = createClient(Deno.env.get("SUPABASE_URL")!, serverKey(), {
+  auth: { persistSession: false },
+});
 
 function samePin(a: string, b: string) {
   if (a.length !== b.length) return false;

@@ -41,6 +41,6 @@ jobs:
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
-          FREESOUND_API_KEY: ${{ secrets.FREESOUND_API_KEY }}
+          FREESOUND_API_KEY: ${{ secrets.FREESOUND_API_KEY || secrets.FREESOUND_API_KEYS }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python make_video.py

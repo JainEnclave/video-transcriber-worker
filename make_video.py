@@ -1,0 +1,785 @@
+"""Script -> video worker (runs in GitHub Actions).
+
+Reads one row of the Supabase `videos` table (VIDEO_ID), makes the narration
+(AI voice / own recording / cloned own voice), finds visuals for every scene
+(Pixabay stock videos & photos, Pollinations AI images), adds Hindi subtitles
+and soft background music, and stores the MP4:
+  - up to 48 MB  -> Supabase Storage bucket "videos" (download from the app)
+  - bigger       -> a GitHub Release in this private repo
+Files older than 7 days are removed automatically at the start of each run.
+"""
+
+import asyncio
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+import requests
+
+os.environ.setdefault("JOB_ID", os.environ.get("VIDEO_ID", ""))
+import transcribe as T  # noqa: E402  (reuses Gemini helpers)
+
+SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
+SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
+VIDEO_ID = os.environ["VIDEO_ID"]
+PIXABAY_KEY = (os.environ.get("PIXABAY_API_KEY") or "").strip()
+PEXELS_KEY = (os.environ.get("PEXELS_API_KEY") or "").strip()
+POLLINATIONS_KEY = (os.environ.get("POLLINATIONS_API_KEY") or "").strip()
+FREESOUND_KEY = (os.environ.get("FREESOUND_API_KEY") or "").strip()
+GH_TOKEN = (os.environ.get("GH_TOKEN") or "").strip()
+GH_REPO = os.environ.get("GITHUB_REPOSITORY", "")
+
+KEEP_DAYS = 7
+SUPABASE_MAX = 48 * 1024 * 1024
+FPS = 30
+GAP = 0.3  # seconds of silence after each AI-voiced scene
+VOICES = {"ai_male": "hi-IN-MadhurNeural", "ai_female": "hi-IN-SwaraNeural"}
+FONT = "Noto Sans Devanagari"
+UA = {"User-Agent": "video-maker/1.0"}
+
+log = T.log
+
+
+# ------------------------------------------------------------- Supabase --
+def sb_headers(extra=None):
+    h = {"apikey": SERVICE_KEY}
+    if SERVICE_KEY.startswith("eyJ"):
+        h["Authorization"] = f"Bearer {SERVICE_KEY}"
+    if extra:
+        h.update(extra)
+    return h
+
+
+def sb_get(table, row_id):
+    r = requests.get(
+        f"{SUPABASE_URL}/rest/v1/{table}",
+        params={"id": f"eq.{row_id}", "select": "*"},
+        headers=sb_headers(),
+        timeout=30,
+    )
+    r.raise_for_status()
+    rows = r.json()
+    if not rows:
+        raise SystemExit(f"{table} {row_id} not found")
+    return rows[0]
+
+
+def sb_update(row_id=None, **fields):
+    fields["updated_at"] = datetime.now(timezone.utc).isoformat()
+    r = requests.patch(
+        f"{SUPABASE_URL}/rest/v1/videos",
+        params={"id": f"eq.{row_id or VIDEO_ID}"},
+        headers=sb_headers({"Content-Type": "application/json", "Prefer": "return=minimal"}),
+        data=json.dumps(fields),
+        timeout=30,
+    )
+    r.raise_for_status()
+
+
+def progress(text):
+    log("PROGRESS:", text)
+    try:
+        sb_update(progress=text)
+    except Exception as e:  # noqa: BLE001
+        log("progress update failed:", e)
+
+
+def storage_download(bucket, path, dest: Path):
+    r = requests.get(
+        f"{SUPABASE_URL}/storage/v1/object/{bucket}/{quote(path)}", headers=sb_headers(), timeout=600
+    )
+    r.raise_for_status()
+    dest.write_bytes(r.content)
+    return dest
+
+
+def storage_upload(bucket, path, src: Path, mime):
+    with open(src, "rb") as fh:
+        r = requests.post(
+            f"{SUPABASE_URL}/storage/v1/object/{bucket}/{quote(path)}",
+            headers=sb_headers({"Content-Type": mime, "x-upsert": "true"}),
+            data=fh,
+            timeout=900,
+        )
+    if r.status_code >= 300:
+        raise RuntimeError(f"Supabase upload HTTP {r.status_code}: {r.text[:300]}")
+
+
+def storage_list(bucket):
+    r = requests.post(
+        f"{SUPABASE_URL}/storage/v1/object/list/{bucket}",
+        headers=sb_headers({"Content-Type": "application/json"}),
+        data=json.dumps({"prefix": "", "limit": 1000}),
+        timeout=30,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def storage_remove(bucket, paths):
+    if not paths:
+        return
+    requests.delete(
+        f"{SUPABASE_URL}/storage/v1/object/{bucket}",
+        headers=sb_headers({"Content-Type": "application/json"}),
+        data=json.dumps({"prefixes": paths}),
+        timeout=30,
+    )
+
+
+# --------------------------------------------------------------- GitHub --
+def gh(method, url, **kw):
+    headers = kw.pop("headers", {})
+    headers.update({"Authorization": f"Bearer {GH_TOKEN}", "Accept": "application/vnd.github+json"})
+    return requests.request(method, url, headers=headers, timeout=kw.pop("timeout", 60), **kw)
+
+
+def gh_release_upload(src: Path, title):
+    tag = f"vid-{VIDEO_ID[:8]}-{int(time.time())}"
+    r = gh(
+        "POST",
+        f"https://api.github.com/repos/{GH_REPO}/releases",
+        json={"tag_name": tag, "target_commitish": "main", "name": (title or "video")[:100],
+              "body": f"video {VIDEO_ID} (auto-deleted after {KEEP_DAYS} days)", "prerelease": True},
+    )
+    if r.status_code >= 300:
+        raise RuntimeError(f"GitHub release HTTP {r.status_code}: {r.text[:300]}")
+    rel = r.json()
+    with open(src, "rb") as fh:
+        a = gh(
+            "POST",
+            f"https://uploads.github.com/repos/{GH_REPO}/releases/{rel['id']}/assets",
+            params={"name": "video.mp4"},
+            headers={"Content-Type": "video/mp4"},
+            data=fh,
+            timeout=1800,
+        )
+    if a.status_code >= 300:
+        raise RuntimeError(f"GitHub asset upload HTTP {a.status_code}: {a.text[:300]}")
+    return a.json()["browser_download_url"]
+
+
+def gh_release_delete_by_url(url):
+    m = re.search(r"/releases/download/([^/]+)/", url or "")
+    if not m:
+        return
+    tag = m.group(1)
+    r = gh("GET", f"https://api.github.com/repos/{GH_REPO}/releases/tags/{tag}")
+    if r.status_code == 200:
+        gh("DELETE", f"https://api.github.com/repos/{GH_REPO}/releases/{r.json()['id']}")
+    gh("DELETE", f"https://api.github.com/repos/{GH_REPO}/git/refs/tags/{tag}")
+
+
+def cleanup_expired():
+    """Delete video files and recordings older than KEEP_DAYS."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)).isoformat()
+    try:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/videos",
+            params={"select": "id,storage,video_path,recording_path", "status": "eq.done",
+                    "created_at": f"lt.{cutoff}"},
+            headers=sb_headers(),
+            timeout=30,
+        )
+        r.raise_for_status()
+        for v in r.json():
+            if v["storage"] == "supabase" and v["video_path"]:
+                storage_remove("videos", [v["video_path"]])
+            elif v["storage"] == "github":
+                gh_release_delete_by_url(v["video_path"])
+            if v.get("recording_path"):
+                storage_remove("recordings", [v["recording_path"]])
+            sb_update(v["id"], status="expired", video_path=None, progress=None)
+            log("expired", v["id"])
+        old = [f["name"] for f in storage_list("recordings") if (f.get("created_at") or "") < cutoff]
+        storage_remove("recordings", old)
+    except Exception as e:  # noqa: BLE001
+        log("cleanup skipped:", str(e)[:300])
+
+
+# --------------------------------------------------------------- helpers --
+def run(cmd, timeout=3600):
+    p = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed: {(p.stderr or p.stdout)[-800:]}")
+    return p.stdout
+
+
+def media_duration(path) -> float:
+    out = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
+    return float(out.strip() or 0)
+
+
+def parse_json(text):
+    text = text.strip()
+    text = re.sub(r"^```[a-z]*\s*|\s*```$", "", text)
+    start = min([i for i in (text.find("{"), text.find("[")) if i >= 0], default=0)
+    return json.loads(text[start:])
+
+
+def download(url, dest: Path, headers=None, timeout=180):
+    r = requests.get(url, headers={**UA, **(headers or {})}, timeout=timeout, stream=True)
+    r.raise_for_status()
+    with open(dest, "wb") as fh:
+        for chunk in r.iter_content(1 << 16):
+            fh.write(chunk)
+    if dest.stat().st_size < 2000:
+        raise RuntimeError("downloaded file too small")
+    return dest
+
+
+# ------------------------------------------------------- script -> scenes --
+def split_sentences(script):
+    script = re.sub(r"[ \t]+", " ", script.replace("\r", ""))
+    parts = re.split(r"(?<=[।॥!?\.])\s+|\n+", script)
+    return [p.strip() for p in parts if p and p.strip()]
+
+
+def group_scenes(sentences, max_words):
+    scenes, cur = [], []
+    for s in sentences:
+        words = s.split()
+        while len(words) > max_words * 1.6:  # very long sentence: cut it
+            scenes.append(" ".join(words[:max_words]))
+            words = words[max_words:]
+        s = " ".join(words)
+        if cur and len(" ".join(cur).split()) + len(words) > max_words:
+            scenes.append(" ".join(cur))
+            cur = []
+        cur.append(s)
+    if cur:
+        scenes.append(" ".join(cur))
+    return [s for s in scenes if s.strip()]
+
+
+def plan_visuals(texts):
+    """Ask Gemini for stock-search words and an AI image prompt for every scene."""
+    numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
+    prompt = (
+        "You plan visuals for a Hindi social media video. For each numbered scene below give:\n"
+        '- "q": 3 short English stock-footage search queries (1-3 concrete visual words each, '
+        "most specific first)\n"
+        '- "img": one English prompt for a photorealistic AI image that fits the scene '
+        "(no text, no logos, no real famous people, culturally Indian where it fits).\n"
+        'Also give "title": a catchy Hindi title for the whole video (max 60 characters).\n'
+        f'Return only JSON: {{"title": "...", "scenes": [{{"q": [...], "img": "..."}}]}} with exactly '
+        f"{len(texts)} scene items in the same order.\n\nScenes:\n{numbered}"
+    )
+    data = parse_json(T.gemini_generate([{"text": prompt}], "[plan]"))
+    scenes = data.get("scenes") or []
+    out = []
+    for i in range(len(texts)):
+        s = scenes[i] if i < len(scenes) and isinstance(scenes[i], dict) else {}
+        q = [x for x in (s.get("q") or []) if isinstance(x, str) and x.strip()] or ["nature", "sky"]
+        out.append({"q": q[:3], "img": s.get("img") or q[0]})
+    return (data.get("title") or "").strip()[:80], out
+
+
+# ------------------------------------------------------------- narration --
+async def _edge_tts(text, voice, out_path):
+    import edge_tts
+
+    words = []
+    com = edge_tts.Communicate(text, voice, boundary="WordBoundary")
+    with open(out_path, "wb") as fh:
+        async for ch in com.stream():
+            if ch["type"] == "audio":
+                fh.write(ch["data"])
+            elif ch["type"] == "WordBoundary":
+                words.append((ch["offset"] / 1e7, (ch["offset"] + ch["duration"]) / 1e7, ch["text"]))
+    return words
+
+
+def tts_ai(text, voice, out_path):
+    last = None
+    for attempt in range(4):
+        try:
+            return asyncio.run(_edge_tts(text, voice, out_path))
+        except Exception as e:  # noqa: BLE001
+            last = e
+            log(f"edge-tts retry {attempt + 1}: {e}")
+            time.sleep(3 * (attempt + 1))
+    raise RuntimeError(f"AI आवाज़ नहीं बनी (Microsoft TTS): {last}")
+
+
+_clone = {}
+
+
+def tts_clone(text, sample: Path, out_path):
+    if "model" not in _clone:
+        progress("आपकी आवाज़ का model install हो रहा है")
+        run([sys.executable, "-m", "pip", "install", "-q", "pocket-tts", "scipy",
+             "--extra-index-url", "https://download.pytorch.org/whl/cpu"], timeout=1800)
+    import scipy.io.wavfile
+    from pocket_tts import TTSModel
+
+    if "model" not in _clone:
+        progress("आपकी आवाज़ का model load हो रहा है")
+        m = TTSModel.load_model(config="hf://saryps-labs/pocket-tts-hindi/config.yaml")
+        _clone["model"] = m
+        _clone["state"] = m.get_state_for_audio_prompt(str(sample), truncate=True)
+    m = _clone["model"]
+    audio = m.generate_audio(_clone["state"], text)
+    scipy.io.wavfile.write(str(out_path), m.sample_rate, audio.numpy())
+    return []  # no word timings: subtitles are spread evenly
+
+
+def to_wav(src, dst, pad_to=None):
+    af = ["-af", f"apad=whole_dur={pad_to:.3f}"] if pad_to else []
+    run(["ffmpeg", "-y", "-v", "error", "-i", src, *af, "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", dst])
+
+
+def concat_files(files, dst, copy=True, list_name="list.txt"):
+    lst = Path(dst).with_name(list_name)
+    lst.write_text("".join(f"file '{Path(f).resolve()}'\n" for f in files))
+    run(["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", lst,
+         *(["-c", "copy"] if copy else []), dst])
+
+
+def captions_from_words(words, offset, max_words):
+    caps, cur = [], []
+    for st, en, w in words:
+        cur.append((st, en, w))
+        if len(cur) >= max_words or re.search(r"[।॥!?,\.]$", w):
+            caps.append((offset + cur[0][0], offset + cur[-1][1], " ".join(x[2] for x in cur)))
+            cur = []
+    if cur:
+        caps.append((offset + cur[0][0], offset + cur[-1][1], " ".join(x[2] for x in cur)))
+    return caps
+
+
+def captions_even(text, start, end, max_words):
+    words = text.split()
+    if not words:
+        return []
+    chunks = [words[i:i + max_words] for i in range(0, len(words), max_words)]
+    total = sum(len(c) for c in chunks)
+    caps, t = [], start
+    for c in chunks:
+        d = (end - start) * len(c) / total
+        caps.append((t, t + d, " ".join(c)))
+        t += d
+    return caps
+
+
+def transcribe_recording(path: Path):
+    """Gemini: speech segments with start/end seconds."""
+    progress("आपकी recording पढ़ी जा रही है")
+    f = T.gemini_upload(path, "audio/mpeg")
+    try:
+        prompt = (
+            "Transcribe this Hindi speech recording into segments of one sentence or phrase each "
+            "(2 to 8 seconds). Write the words exactly as spoken in Devanagari. Return only JSON: "
+            '[{"start": seconds, "end": seconds, "text": "..."}] covering the whole recording in order.'
+        )
+        segs = parse_json(T.gemini_generate(
+            [{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}}, {"text": prompt}], "[rec]"))
+    finally:
+        T.gemini_delete(f["name"])
+    out = []
+    for s in segs:
+        try:
+            a, b, t = float(s["start"]), float(s["end"]), str(s["text"]).strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if t and b > a:
+            out.append((a, b, t))
+    if not out:
+        raise RuntimeError("Recording में बोली नहीं मिली")
+    return sorted(out)
+
+
+# --------------------------------------------------------------- visuals --
+_cache, _used = {}, set()
+
+
+def pixabay_videos(q, vertical):
+    if not PIXABAY_KEY:
+        return []
+    key = ("pv", q)
+    if key not in _cache:
+        r = requests.get("https://pixabay.com/api/videos/", params={
+            "key": PIXABAY_KEY, "q": q[:100], "safesearch": "true", "per_page": 20}, timeout=30)
+        _cache[key] = r.json().get("hits", []) if r.ok else []
+    hits = _cache[key]
+    if vertical:
+        hits = sorted(hits, key=lambda h: -int(h["videos"].get("medium", {}).get("height", 0)
+                                              > h["videos"].get("medium", {}).get("width", 1)))
+    return hits
+
+
+def pixabay_images(q, vertical):
+    if not PIXABAY_KEY:
+        return []
+    key = ("pi", q, vertical)
+    if key not in _cache:
+        r = requests.get("https://pixabay.com/api/", params={
+            "key": PIXABAY_KEY, "q": q[:100], "image_type": "photo", "safesearch": "true",
+            "orientation": "vertical" if vertical else "horizontal", "per_page": 20}, timeout=30)
+        _cache[key] = r.json().get("hits", []) if r.ok else []
+    return _cache[key]
+
+
+def pexels_videos(q, vertical):
+    if not PEXELS_KEY:
+        return []
+    key = ("xv", q)
+    if key not in _cache:
+        r = requests.get("https://api.pexels.com/videos/search", headers={"Authorization": PEXELS_KEY},
+                         params={"query": q, "per_page": 15,
+                                 "orientation": "portrait" if vertical else "landscape"}, timeout=30)
+        _cache[key] = r.json().get("videos", []) if r.ok else []
+    return _cache[key]
+
+
+def pick_stock_video(queries, vertical, quality, dest):
+    want = "large" if quality >= 1080 else "medium"
+    for q in queries:
+        for h in pixabay_videos(q, vertical)[:8]:
+            vid = f"pv{h['id']}"
+            if vid in _used:
+                continue
+            v = h["videos"].get(want) or h["videos"].get("medium") or h["videos"].get("small")
+            if not v or not v.get("url"):
+                continue
+            try:
+                download(v["url"], dest)
+                _used.add(vid)
+                return "video"
+            except Exception as e:  # noqa: BLE001
+                log("pixabay video dl failed", e)
+        for h in pexels_videos(q, vertical)[:6]:
+            vid = f"xv{h['id']}"
+            if vid in _used:
+                continue
+            files = sorted(h.get("video_files", []), key=lambda f: abs((f.get("height") or 0) - quality))
+            if not files:
+                continue
+            try:
+                download(files[0]["link"], dest)
+                _used.add(vid)
+                return "video"
+            except Exception as e:  # noqa: BLE001
+                log("pexels dl failed", e)
+    return None
+
+
+def pick_stock_image(queries, vertical, dest):
+    for q in queries:
+        for h in pixabay_images(q, vertical)[:8]:
+            iid = f"pi{h['id']}"
+            if iid in _used:
+                continue
+            try:
+                download(h.get("largeImageURL") or h["webformatURL"], dest)
+                _used.add(iid)
+                return "image"
+            except Exception as e:  # noqa: BLE001
+                log("pixabay image dl failed", e)
+    return None
+
+
+_poll_lock_time = [0.0]
+
+
+def ai_image(prompt, W, H, dest):
+    scale = 1024 / max(W, H)
+    w, h = int(W * scale) // 8 * 8, int(H * scale) // 8 * 8
+    full = f"{prompt}, photorealistic, cinematic light, high detail, no text, no watermark"
+    params = {"width": w, "height": h, "model": "flux", "nologo": "true", "seed": random.randint(1, 10**6)}
+    urls = []
+    if POLLINATIONS_KEY:
+        urls.append(("https://gen.pollinations.ai/image/" + quote(full),
+                     {"Authorization": f"Bearer {POLLINATIONS_KEY}"}))
+    urls.append(("https://image.pollinations.ai/prompt/" + quote(full), {}))
+    for url, headers in urls:
+        for attempt in range(2):
+            try:
+                if not headers:  # anonymous tier: 1 request / 15 s
+                    wait = 16 - (time.time() - _poll_lock_time[0])
+                    if wait > 0:
+                        time.sleep(wait)
+                    _poll_lock_time[0] = time.time()
+                r = requests.get(url, params=params, headers={**UA, **headers}, timeout=180)
+                if r.ok and r.headers.get("content-type", "").startswith("image") and len(r.content) > 5000:
+                    dest.write_bytes(r.content)
+                    return "image"
+                log(f"pollinations HTTP {r.status_code}")
+            except Exception as e:  # noqa: BLE001
+                log("pollinations failed", e)
+            time.sleep(3)
+    return None
+
+
+def get_visual(i, plan, job, W, H, work):
+    vertical = H > W
+    base = work / f"m{i:04d}"
+    use_ai_first = job["ai_images"] and i % 3 == 1
+    order = ["ai", "video", "image"] if use_ai_first else ["video", "image", "ai"]
+    for kind in order:
+        try:
+            if kind == "video":
+                k = pick_stock_video(plan["q"], vertical, job["quality"], base.with_suffix(".mp4"))
+                if k:
+                    return k, base.with_suffix(".mp4")
+            elif kind == "image":
+                k = pick_stock_image(plan["q"], vertical, base.with_suffix(".jpg"))
+                if k:
+                    return k, base.with_suffix(".jpg")
+            else:
+                k = ai_image(plan["img"], W, H, base.with_suffix(".jpg"))
+                if k:
+                    return k, base.with_suffix(".jpg")
+        except Exception as e:  # noqa: BLE001
+            log(f"scene {i} {kind} failed: {e}")
+    return "color", None
+
+
+# ------------------------------------------------------------- rendering --
+def render_clip(kind, src, dur, W, H, dst):
+    common = ["-t", f"{dur:.3f}", "-an", "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
+              "-crf", "20", "-pix_fmt", "yuv420p", dst]
+    if kind == "video":
+        vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS}"
+        run(["ffmpeg", "-y", "-v", "error", "-stream_loop", "-1", "-i", src, "-vf", vf, *common])
+    elif kind == "image":
+        frames = max(1, int(dur * FPS) + 1)
+        bw, bh = int(W * 1.25) // 2 * 2, int(H * 1.25) // 2 * 2
+        zin = random.choice([True, False])
+        z = "min(1+0.12*on/{f},1.12)" if zin else "max(1.12-0.12*on/{f},1)"
+        vf = (f"scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+              f"zoompan=z='{z.format(f=frames)}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+              f":d={frames}:s={W}x{H}:fps={FPS},setsar=1")
+        run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-framerate", "1", "-t", "1", "-i", src,
+             "-vf", vf, *common])
+    else:
+        run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", f"color=c=0x1d2b3a:s={W}x{H}:r={FPS}",
+             "-vf", "setsar=1", *common])
+
+
+def make_music(total, work: Path, non_commercial: bool):
+    """Freesound CC0 (only for non-commercial videos) or a generated soft drone."""
+    if non_commercial and FREESOUND_KEY:
+        try:
+            r = requests.get("https://freesound.org/apiv2/search/text/", params={
+                "query": random.choice(["calm ambient music", "meditation music", "soft piano ambient",
+                                        "peaceful background music"]),
+                "filter": 'license:"Creative Commons 0" duration:[60 TO 900]',
+                "fields": "id,name,previews,license", "page_size": 15, "token": FREESOUND_KEY,
+            }, timeout=30)
+            res = r.json().get("results", []) if r.ok else []
+            if res:
+                pick = random.choice(res[:10])
+                dst = download(pick["previews"]["preview-hq-mp3"], work / "music_src.mp3")
+                log("music: freesound", pick["id"], pick["name"])
+                return dst
+        except Exception as e:  # noqa: BLE001
+            log("freesound failed, using generated music:", e)
+    # generated tanpura-like drone (Sa - Pa - Sa'), slowly breathing
+    dst = work / "music_src.wav"
+    d = f"{total + 2:.1f}"
+    freqs = [(130.81, 0.5), (196.0, 0.32), (261.63, 0.25), (392.0, 0.08), (523.25, 0.05)]
+    inputs, labels = [], []
+    for i, (f, v) in enumerate(freqs):
+        inputs += ["-f", "lavfi", "-i", f"sine=f={f}:d={d}:sample_rate=44100"]
+        labels.append(f"[{i}]volume={v},vibrato=f=4.5:d=0.02[s{i}]")
+    mix = ";".join(labels) + ";" + "".join(f"[s{i}]" for i in range(len(freqs))) + (
+        f"amix=inputs={len(freqs)}:normalize=0,tremolo=f=0.2:d=0.35,lowpass=f=1800,"
+        "aecho=0.8:0.6:300|600:0.3|0.2,afade=t=in:d=3")
+    run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", mix, "-ac", "2", dst])
+    log("music: generated drone")
+    return dst
+
+
+def ass_time(t):
+    t = max(0.0, t)
+    h, rem = divmod(t, 3600)
+    m, s = divmod(rem, 60)
+    return f"{int(h)}:{int(m):02d}:{s:05.2f}"
+
+
+def write_ass(caps, W, H, path: Path):
+    vertical = H > W
+    fs = int(H * (0.042 if vertical else 0.055))
+    mv = int(H * (0.22 if vertical else 0.06))
+    out = int(max(3, fs * 0.08))
+    lines = [
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "WrapStyle: 0", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Default,{FONT},{fs},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,"
+        f"{out},1,2,{int(W * 0.06)},{int(W * 0.06)},{mv},1",
+        "", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    for st, en, text in caps:
+        text = text.replace("\n", " ").replace("{", "(").replace("}", ")")
+        lines.append(f"Dialogue: 0,{ass_time(st)},{ass_time(max(en, st + 0.4))},Default,,0,0,0,,{text}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ------------------------------------------------------------------ main --
+def main():
+    job = sb_get("videos", VIDEO_ID)
+    log(f"Video {VIDEO_ID}: format={job['format']} quality={job['quality']} voice={job['voice']} "
+        f"ai_images={job['ai_images']} subtitles={job['subtitles']} non_commercial={job['non_commercial']}")
+    sb_update(status="processing", error=None, progress="शुरू हो रहा है")
+    cleanup_expired()
+
+    q = int(job["quality"])
+    if job["format"] == "reel":
+        W, H = (1080, 1920) if q >= 1080 else (720, 1280)
+    else:
+        W, H = (1920, 1080) if q >= 1080 else (1280, 720)
+    vertical = H > W
+    max_words = 9 if vertical else 18      # words per scene
+    cap_words = 4 if vertical else 7       # words per subtitle line
+
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        captions, scene_durs, narration = [], [], work / "narration.wav"
+
+        if job["voice"] == "own_recording":
+            rec = storage_download("recordings", job["recording_path"], work / "rec_src")
+            mp3 = work / "rec.mp3"
+            run(["ffmpeg", "-y", "-v", "error", "-i", rec, "-vn", "-ac", "1", "-ar", "24000", "-b:a", "64k", mp3])
+            to_wav(mp3, narration)
+            total = media_duration(narration)
+            segs = transcribe_recording(mp3)
+            # group segments into scenes of ~5 s (reel) / ~10 s (long)
+            target = 5.0 if vertical else 10.0
+            groups, cur = [], []
+            for s in segs:
+                cur.append(s)
+                if cur[-1][1] - cur[0][0] >= target:
+                    groups.append(cur)
+                    cur = []
+            if cur:
+                groups.append(cur)
+            texts = [" ".join(s[2] for s in g) for g in groups]
+            starts = [0.0] + [g[0][0] for g in groups[1:]]
+            ends = starts[1:] + [total]
+            scene_durs = [max(0.8, e - s) for s, e in zip(starts, ends)]
+            for a, b, t in segs:
+                captions += captions_even(t, a, b, cap_words)
+            if not job.get("script"):
+                sb_update(script="\n".join(s[2] for s in segs))
+        else:
+            texts = group_scenes(split_sentences(job["script"]), max_words)
+            if not texts:
+                raise RuntimeError("Script खाली है")
+            sample = None
+            if job["voice"] == "own_clone":
+                vs = [f["name"] for f in storage_list("voice") if f["name"].startswith("sample.")]
+                if not vs:
+                    raise RuntimeError("आपकी आवाज़ का नमूना नहीं मिला")
+                sample_src = storage_download("voice", vs[0], work / vs[0])
+                sample = work / "sample.wav"
+                run(["ffmpeg", "-y", "-v", "error", "-i", sample_src, "-ac", "1", "-ar", "24000", "-t", "30", sample])
+            wavs, offset = [], 0.0
+            for i, t in enumerate(texts):
+                if i % 5 == 0:
+                    progress(f"आवाज़ बन रही है ({i + 1}/{len(texts)})")
+                raw = work / f"a{i:04d}.{'mp3' if sample is None else 'wav'}"
+                words = (tts_ai(t, VOICES[job["voice"]], raw) if sample is None
+                         else tts_clone(t, sample, raw))
+                d = media_duration(raw) + GAP
+                w = work / f"a{i:04d}_p.wav"
+                to_wav(raw, w, pad_to=d)
+                d = media_duration(w)
+                wavs.append(w)
+                scene_durs.append(d)
+                captions += (captions_from_words(words, offset, cap_words) if words
+                             else captions_even(t, offset, offset + d - GAP, cap_words))
+                offset += d
+            concat_files(wavs, narration, list_name="alist.txt")
+            total = media_duration(narration)
+
+        log(f"{len(texts)} scenes, {total:.1f} s")
+        progress(f"दृश्य खोजे जा रहे हैं ({len(texts)})")
+        title, plans = plan_visuals(texts)
+        if title and not job.get("title"):
+            sb_update(title=title)
+
+        # visuals (network bound -> parallel), then clips (cpu bound)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            visuals = list(ex.map(lambda i: get_visual(i, plans[i], job, W, H, work), range(len(texts))))
+        kinds = [k for k, _ in visuals]
+        log("visuals:", {k: kinds.count(k) for k in set(kinds)})
+
+        progress("Video जोड़ा जा रहा है")
+        clips = [work / f"c{i:04d}.mp4" for i in range(len(texts))]
+        done = [0]
+
+        def mk(i):
+            kind, src = visuals[i]
+            try:
+                render_clip(kind, src, scene_durs[i], W, H, clips[i])
+            except Exception as e:  # noqa: BLE001
+                log(f"clip {i} failed ({e}); using plain background")
+                render_clip("color", None, scene_durs[i], W, H, clips[i])
+            done[0] += 1
+            if done[0] % 10 == 0:
+                progress(f"Video जोड़ा जा रहा है ({done[0]}/{len(clips)})")
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
+            list(ex.map(mk, range(len(clips))))
+        silent = work / "silent.mp4"
+        concat_files(clips, silent, list_name="vlist.txt")
+
+        music = make_music(total, work, bool(job["non_commercial"]))
+        subs = work / "subs.ass"
+        vf = "null"
+        if job["subtitles"] and captions:
+            write_ass(captions, W, H, subs)
+            vf = f"ass={subs}"
+
+        progress("आख़िरी video बन रहा है")
+        out = work / "final.mp4"
+        crf = "23" if vertical else "26"
+        fade = max(0.0, total - 2.5)
+        run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", narration, "-stream_loop", "-1", "-i", music,
+             "-filter_complex",
+             f"[0:v]{vf}[v];[2:a]volume=0.10,afade=t=out:st={fade:.2f}:d=2.5[m];"
+             "[1:a]aresample=44100,aformat=channel_layouts=stereo[n];"
+             "[n][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
+             "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out], timeout=5400)
+
+        size = out.stat().st_size
+        log(f"final: {size / 1e6:.1f} MB, {total:.1f} s")
+        progress("Video save हो रहा है")
+        if size <= SUPABASE_MAX:
+            path = f"{VIDEO_ID}.mp4"
+            storage_upload("videos", path, out, "video/mp4")
+            storage, video_path = "supabase", path
+        else:
+            storage, video_path = "github", gh_release_upload(out, title or job.get("title"))
+        sb_update(status="done", progress=None, storage=storage, video_path=video_path,
+                  size_bytes=size, duration_sec=round(total, 1))
+        log("DONE", storage)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001
+        msg = str(e)
+        log("FAILED:", msg)
+        try:
+            sb_update(status="error", progress=None, error="गड़बड़ी: " + msg[-400:])
+        except Exception:  # noqa: BLE001
+            pass
+        sys.exit(1)

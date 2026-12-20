@@ -41,7 +41,6 @@ GH_REPO = os.environ.get("GITHUB_REPOSITORY", "")
 KEEP_DAYS = 7
 SUPABASE_MAX = 48 * 1024 * 1024
 FPS = 30
-GAP = 0.3  # seconds of silence after each AI-voiced scene
 VOICES = {"ai_male": "hi-IN-MadhurNeural", "ai_female": "hi-IN-SwaraNeural"}
 FONT = "Noto Sans Devanagari"
 UA = {"User-Agent": "video-maker/1.0"}
@@ -245,20 +244,57 @@ def split_sentences(script):
 
 
 def group_scenes(sentences, max_words):
-    scenes, cur = [], []
-    for s in sentences:
-        words = s.split()
-        while len(words) > max_words * 1.6:  # very long sentence: cut it
-            scenes.append(" ".join(words[:max_words]))
-            words = words[max_words:]
-        s = " ".join(words)
-        if cur and len(" ".join(cur).split()) + len(words) > max_words:
-            scenes.append(" ".join(cur))
-            cur = []
-        cur.append(s)
+    """Join whole sentences into groups of up to max_words. A sentence is never cut."""
+    groups, cur, n = [], [], 0
+    for sent in sentences:
+        w = len(sent.split())
+        if cur and n + w > max_words:
+            groups.append(" ".join(cur))
+            cur, n = [], 0
+        cur.append(sent)
+        n += w
     if cur:
-        scenes.append(" ".join(cur))
-    return [s for s in scenes if s.strip()]
+        groups.append(" ".join(cur))
+    return [g for g in groups if g.strip()]
+
+
+def even_words(text, start, end):
+    words = text.split()
+    if not words:
+        return []
+    step = (end - start) / len(words)
+    return [(start + i * step, start + (i + 1) * step, w) for i, w in enumerate(words)]
+
+
+def cut_scenes(words, total, target):
+    """Split the narration timeline into visual scenes, cutting at natural pauses."""
+    if not words:
+        return [""], [total]
+    starts, texts, cur = [0.0], [], []
+    for i, (st, en, w) in enumerate(words):
+        cur.append(w)
+        nxt = words[i + 1][0] if i + 1 < len(words) else None
+        if nxt is None:
+            break
+        dur = en - starts[-1]
+        pause = nxt - en
+        if ((pause >= 0.4 and dur >= target * 0.5) or (pause >= 0.18 and dur >= target)
+                or dur >= target * 2):
+            texts.append(" ".join(cur))
+            cur = []
+            starts.append(nxt)
+    texts.append(" ".join(cur))
+    durs = [b - a for a, b in zip(starts, starts[1:] + [total])]
+    # merge scenes shorter than 1.2 s into the previous one
+    out_t, out_d = [], []
+    for t, d in zip(texts, durs):
+        if out_t and d < 1.2:
+            out_t[-1] += " " + t
+            out_d[-1] += d
+        else:
+            out_t.append(t)
+            out_d.append(d)
+    return out_t, out_d
 
 
 def plan_visuals(texts):
@@ -347,9 +383,10 @@ def concat_files(files, dst, copy=True, list_name="list.txt"):
 
 def captions_from_words(words, offset, max_words):
     caps, cur = [], []
-    for st, en, w in words:
+    for i, (st, en, w) in enumerate(words):
         cur.append((st, en, w))
-        if len(cur) >= max_words or re.search(r"[।॥!?,\.]$", w):
+        nxt = words[i + 1][0] if i + 1 < len(words) else en
+        if len(cur) >= max_words or re.search(r"[।॥!?,\.]$", w) or nxt - en >= 0.25:
             caps.append((offset + cur[0][0], offset + cur[-1][1], " ".join(x[2] for x in cur)))
             cur = []
     if cur:
@@ -647,7 +684,6 @@ def main():
     else:
         W, H = (1920, 1080) if q >= 1080 else (1280, 720)
     vertical = H > W
-    max_words = 9 if vertical else 18      # words per scene
     cap_words = 4 if vertical else 7       # words per subtitle line
 
     with tempfile.TemporaryDirectory() as td:
@@ -680,8 +716,8 @@ def main():
             if not job.get("script"):
                 sb_update(script="\n".join(s[2] for s in segs))
         else:
-            texts = group_scenes(split_sentences(job["script"]), max_words)
-            if not texts:
+            chunks = group_scenes(split_sentences(job["script"]), 70)
+            if not chunks:
                 raise RuntimeError("Script खाली है")
             sample = None
             if job["voice"] == "own_clone":
@@ -691,24 +727,33 @@ def main():
                 sample_src = storage_download("voice", vs[0], work / vs[0])
                 sample = work / "sample.wav"
                 run(["ffmpeg", "-y", "-v", "error", "-i", sample_src, "-ac", "1", "-ar", "24000", "-t", "30", sample])
-            wavs, offset = [], 0.0
-            for i, t in enumerate(texts):
-                if i % 5 == 0:
-                    progress(f"आवाज़ बन रही है ({i + 1}/{len(texts)})")
+            pause = work / "pause.wav"
+            run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                 "-t", "0.35", "-c:a", "pcm_s16le", pause])
+            pause_d = media_duration(pause)
+            wavs, all_words, offset = [], [], 0.0
+            for i, t in enumerate(chunks):
+                progress(f"आवाज़ बन रही है ({i + 1}/{len(chunks)})")
                 raw = work / f"a{i:04d}.{'mp3' if sample is None else 'wav'}"
                 words = (tts_ai(t, VOICES[job["voice"]], raw) if sample is None
                          else tts_clone(t, sample, raw))
-                d = media_duration(raw) + GAP
                 w = work / f"a{i:04d}_p.wav"
-                to_wav(raw, w, pad_to=d)
+                to_wav(raw, w)
                 d = media_duration(w)
+                if not words:
+                    words = even_words(t, 0.0, d)
+                all_words += [(offset + a, offset + b, wd) for a, b, wd in words]
                 wavs.append(w)
-                scene_durs.append(d)
-                captions += (captions_from_words(words, offset, cap_words) if words
-                             else captions_even(t, offset, offset + d - GAP, cap_words))
                 offset += d
+                if i < len(chunks) - 1:
+                    wavs.append(pause)
+                    offset += pause_d
             concat_files(wavs, narration, list_name="alist.txt")
             total = media_duration(narration)
+            log(f"{len(chunks)} audio parts, {len(all_words)} words")
+            target = 4.0 if vertical else 8.0
+            texts, scene_durs = cut_scenes(all_words, total, target)
+            captions = captions_from_words(all_words, 0.0, cap_words)
 
         log(f"{len(texts)} scenes, {total:.1f} s")
         progress(f"दृश्य खोजे जा रहे हैं ({len(texts)})")

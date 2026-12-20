@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -39,7 +40,8 @@ MODEL_CANDIDATES = [
     if m
 ]
 
-CHUNK_SECONDS = 600  # 10 minutes
+CHUNK_SECONDS = 300  # 5-minute pieces, sent to Gemini side by side
+PARALLEL = 4  # pieces processed at the same time
 GEMINI_BASE = "https://generativelanguage.googleapis.com"
 
 PROMPT = """Transcribe ALL speech in this media, from start to end, word for word.
@@ -162,47 +164,78 @@ def _gemini_headers():
     return {"x-goog-api-key": GEMINI_KEY}
 
 
-def gemini_generate(parts):
-    """Call generateContent, trying candidate models; retries on rate limits."""
-    body = {
-        "contents": [{"role": "user", "parts": parts}],
-        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 32768},
-    }
+# Speed settings: low video resolution (we only need the sound) and minimal
+# "thinking". If a model rejects a setting, it is dropped automatically.
+SPEED_CONFIGS = [
+    {"mediaResolution": "MEDIA_RESOLUTION_LOW", "thinkingConfig": {"thinkingLevel": "minimal"}},
+    {"mediaResolution": "MEDIA_RESOLUTION_LOW", "thinkingConfig": {"thinkingBudget": 0}},
+    {"mediaResolution": "MEDIA_RESOLUTION_LOW"},
+    {},
+]
+_speed_idx = {}  # model -> index of the speed config that worked
+
+
+def _extract_text(data):
+    cands = data.get("candidates") or []
+    if not cands:
+        raise RuntimeError(f"Gemini returned no text: {json.dumps(data)[:600]}")
+    text = "".join(
+        p.get("text", "")
+        for p in (cands[0].get("content") or {}).get("parts", [])
+        if not p.get("thought")
+    ).strip()
+    if cands[0].get("finishReason") == "MAX_TOKENS":
+        text += "\n[यहाँ transcript कट गया]"
+    if not text:
+        raise RuntimeError("Gemini returned empty text")
+    return text
+
+
+def gemini_generate(parts, label=""):
+    """Call generateContent. Busy/overloaded model -> quickly try the next one."""
     last_err = None
-    for model in MODEL_CANDIDATES:
-        for attempt in range(4):
-            r = requests.post(
-                f"{GEMINI_BASE}/v1beta/models/{model}:generateContent",
-                headers={**_gemini_headers(), "Content-Type": "application/json"},
-                data=json.dumps(body),
-                timeout=900,
-            )
-            if r.status_code == 404:
-                last_err = f"model {model} not found"
-                log(last_err)
-                break  # try next model
-            if r.status_code in (429, 500, 503) and attempt < 3:
-                wait = 30 * (attempt + 1)
-                log(f"{model}: HTTP {r.status_code}, waiting {wait}s")
-                time.sleep(wait)
-                continue
-            if r.status_code != 200:
-                raise RuntimeError(f"Gemini HTTP {r.status_code}: {r.text[:600]}")
-            data = r.json()
-            cands = data.get("candidates") or []
-            if not cands:
-                raise RuntimeError(f"Gemini returned no text: {json.dumps(data)[:600]}")
-            text = "".join(
-                p.get("text", "")
-                for p in (cands[0].get("content") or {}).get("parts", [])
-                if not p.get("thought")
-            ).strip()
-            if cands[0].get("finishReason") == "MAX_TOKENS":
-                text += "\n[यहाँ transcript कट गया]"
-            log(f"model {model}: {len(text)} chars")
-            if not text:
-                raise RuntimeError("Gemini returned empty text")
-            return text
+    for round_no in range(3):  # whole model list, up to 3 rounds
+        if round_no:
+            wait = 20 * round_no
+            log(f"{label} all models busy, waiting {wait}s")
+            time.sleep(wait)
+        for model in MODEL_CANDIDATES:
+            idx = _speed_idx.get(model, 0)
+            while idx < len(SPEED_CONFIGS):
+                cfg = {"temperature": 0.2, "maxOutputTokens": 32768, **SPEED_CONFIGS[idx]}
+                body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": cfg}
+                t0 = time.time()
+                try:
+                    r = requests.post(
+                        f"{GEMINI_BASE}/v1beta/models/{model}:generateContent",
+                        headers={**_gemini_headers(), "Content-Type": "application/json"},
+                        data=json.dumps(body),
+                        timeout=600,
+                    )
+                except requests.RequestException as e:
+                    last_err = f"{model}: {e}"
+                    log(label, last_err)
+                    break
+                if r.status_code == 400 and idx < len(SPEED_CONFIGS) - 1 and (
+                    "thinking" in r.text.lower() or "media_resolution" in r.text.lower()
+                    or "mediaresolution" in r.text.lower() or "unknown name" in r.text.lower()
+                ):
+                    idx += 1  # drop a speed setting this model does not accept
+                    continue
+                if r.status_code == 404:
+                    last_err = f"model {model} not found"
+                    log(label, last_err)
+                    break
+                if r.status_code in (429, 500, 502, 503, 504):
+                    last_err = f"{model}: HTTP {r.status_code}"
+                    log(label, last_err, "-> next model")
+                    break
+                if r.status_code != 200:
+                    raise RuntimeError(f"Gemini HTTP {r.status_code}: {r.text[:600]}")
+                _speed_idx[model] = idx
+                text = _extract_text(r.json())
+                log(f"{label} {model} (speed cfg {idx}): {len(text)} chars in {time.time() - t0:.0f}s")
+                return text
     raise RuntimeError(last_err or "No Gemini model worked")
 
 
@@ -254,27 +287,56 @@ def gemini_delete(name):
 
 
 # ------------------------------------------------------------- strategies --
+def youtube_page_info(url):
+    """Title and duration from the public YouTube page (yt-dlp is often blocked on servers)."""
+    try:
+        r = requests.get(
+            url,
+            headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en-US,en;q=0.9"},
+            timeout=20,
+        )
+        html = r.text
+        m = re.search(r'"lengthSeconds":"(\d+)"', html)
+        t = re.search(r'<meta name="title" content="([^"]*)"', html) or re.search(
+            r"<title>(.*?)</title>", html
+        )
+        title = None
+        if t:
+            import html as _h
+
+            title = _h.unescape(t.group(1)).replace(" - YouTube", "").strip() or None
+        return title, (int(m.group(1)) if m else None)
+    except Exception as e:  # noqa: BLE001
+        log("youtube page info failed:", str(e)[-200:])
+        return None, None
+
+
 def transcribe_youtube_link(url, duration, prompt):
-    if not duration or duration <= CHUNK_SECONDS * 1.5:
-        return gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}])
-    pieces = []
+    if not duration or duration <= CHUNK_SECONDS * 1.4:
+        return gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}], "[full]")
+    clips = []
     start = 0
     while start < duration:
         end = min(start + CHUNK_SECONDS, duration)
-        log(f"YouTube clip {start}-{end}s")
-        pieces.append(
-            gemini_generate(
-                [
-                    {
-                        "file_data": {"file_uri": url},
-                        "video_metadata": {"start_offset": f"{start}s", "end_offset": f"{end}s"},
-                    },
-                    {"text": prompt},
-                ]
-            )
-        )
+        clips.append((start, end))
         start = end
-    return "\n\n".join(pieces)
+    log(f"YouTube: {len(clips)} clips, {PARALLEL} at a time")
+
+    def one(se):
+        st, en = se
+        return gemini_generate(
+            [
+                {
+                    "file_data": {"file_uri": url},
+                    "video_metadata": {"start_offset": f"{st}s", "end_offset": f"{en}s"},
+                },
+                {"text": prompt},
+            ],
+            f"[{st // 60}-{en // 60} min]",
+        )
+
+    with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
+        return "\n\n".join(ex.map(one, clips))
 
 
 def transcribe_by_download(url, prompt):
@@ -297,18 +359,22 @@ def transcribe_by_download(url, prompt):
         parts = sorted(td.glob("part_*.mp3"))
         if not parts:
             raise RuntimeError("audio conversion failed")
-        texts = []
-        for i, p in enumerate(parts, 1):
-            log(f"piece {i}/{len(parts)} ({p.stat().st_size // 1024} KB)")
+        log(f"{len(parts)} audio pieces, {PARALLEL} at a time")
+
+        def one(ip):
+            i, p = ip
+            label = f"[piece {i}/{len(parts)}]"
             f = gemini_upload(p, "audio/mpeg")
             try:
-                texts.append(
-                    gemini_generate(
-                        [{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}}, {"text": prompt}]
-                    )
+                return gemini_generate(
+                    [{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}}, {"text": prompt}],
+                    label,
                 )
             finally:
                 gemini_delete(f["name"])
+
+        with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
+            texts = list(ex.map(one, enumerate(parts, 1)))
         return "\n\n".join(texts)
 
 
@@ -325,7 +391,13 @@ def main():
     sb_update(status="processing", error=None)
 
     try:
-        title, duration = get_info(url)
+        if platform == "youtube":
+            title, duration = youtube_page_info(url)
+            if not duration:
+                title2, duration = get_info(url)
+                title = title or title2
+        else:
+            title, duration = get_info(url)
         if title:
             sb_update(title=title[:300])
         log(f"title={title!r} duration={duration}")

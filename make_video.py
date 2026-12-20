@@ -347,6 +347,46 @@ def tts_ai(text, voice, out_path):
     raise RuntimeError(f"AI आवाज़ नहीं बनी (Microsoft TTS): {last}")
 
 
+
+# ------------------------------------------------- sentence-exact timing --
+PHRASE_SPLIT = re.compile(r"(?<=[,،;:।॥!?\.])\s+")
+
+
+def trim_silence(src, dst):
+    """Remove leading/trailing silence so sentence timing is exact."""
+    af = ("silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.02,"
+          "areverse,silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05,areverse")
+    run(["ffmpeg", "-y", "-v", "error", "-i", src, "-af", af, "-ac", "1", "-ar", "24000",
+         "-c:a", "pcm_s16le", dst])
+
+
+def pause_after(sentence):
+    if sentence.endswith("\n\n"):
+        return 0.8
+    end = sentence.rstrip()[-1:] if sentence.strip() else ""
+    return 0.45 if end in "।॥.!?" else 0.3
+
+
+def phrase_captions(sentence, start, end, max_words):
+    """Caption chunks for one sentence, split at its own punctuation, timed by length."""
+    chunks = []
+    for ph in PHRASE_SPLIT.split(sentence.strip()):
+        words = ph.split()
+        while words:
+            n = len(words)
+            take = n if n <= max_words else (max_words if n - max_words >= 2 else n - 2)
+            chunks.append(" ".join(words[:take]))
+            words = words[take:]
+    weights = [len(re.sub(r"\s", "", c)) + 2 for c in chunks]
+    total_w = sum(weights) or 1
+    caps, t = [], start
+    for c, w in zip(chunks, weights):
+        d = (end - start) * w / total_w
+        caps.append((t, t + d, c))
+        t += d
+    return caps
+
+
 _clone = {}
 
 
@@ -664,6 +704,10 @@ def write_ass(caps, W, H, path: Path):
         "", "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
+    caps = sorted(caps)
+    # close tiny gaps so captions don't flicker between phrases
+    caps = [(st, (caps[i + 1][0] if i + 1 < len(caps) and 0 < caps[i + 1][0] - en < 0.6 else en), t)
+            for i, (st, en, t) in enumerate(caps)]
     for st, en, text in caps:
         text = text.replace("\n", " ").replace("{", "(").replace("}", ")")
         lines.append(f"Dialogue: 0,{ass_time(st)},{ass_time(max(en, st + 0.4))},Default,,0,0,0,,{text}")
@@ -716,8 +760,8 @@ def main():
             if not job.get("script"):
                 sb_update(script="\n".join(s[2] for s in segs))
         else:
-            chunks = group_scenes(split_sentences(job["script"]), 70)
-            if not chunks:
+            sentences = split_sentences(job["script"])
+            if not sentences:
                 raise RuntimeError("Script खाली है")
             sample = None
             if job["voice"] == "own_clone":
@@ -727,33 +771,107 @@ def main():
                 sample_src = storage_download("voice", vs[0], work / vs[0])
                 sample = work / "sample.wav"
                 run(["ffmpeg", "-y", "-v", "error", "-i", sample_src, "-ac", "1", "-ar", "24000", "-t", "30", sample])
-            pause = work / "pause.wav"
-            run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
-                 "-t", "0.35", "-c:a", "pcm_s16le", pause])
-            pause_d = media_duration(pause)
-            wavs, all_words, offset = [], [], 0.0
-            for i, t in enumerate(chunks):
-                progress(f"आवाज़ बन रही है ({i + 1}/{len(chunks)})")
+
+            # one TTS call per sentence: exact sentence timing, natural tone inside the sentence
+            done_n = [0]
+
+            def speak(i):
+                t = sentences[i]
                 raw = work / f"a{i:04d}.{'mp3' if sample is None else 'wav'}"
-                words = (tts_ai(t, VOICES[job["voice"]], raw) if sample is None
-                         else tts_clone(t, sample, raw))
-                w = work / f"a{i:04d}_p.wav"
-                to_wav(raw, w)
+                if sample is None:
+                    words = tts_ai(t, VOICES[job["voice"]], raw)
+                else:
+                    words = tts_clone(t, sample, raw)
+                w = work / f"a{i:04d}_t.wav"
+                trim_silence(raw, w)
+                done_n[0] += 1
+                if done_n[0] % 5 == 0:
+                    progress(f"आवाज़ बन रही है ({done_n[0]}/{len(sentences)})")
+                return w, words
+
+            progress(f"आवाज़ बन रही है (0/{len(sentences)})")
+            workers = 1 if sample is not None else 4
+            with ThreadPoolExecutor(max_workers=workers) as ex:
+                spoken = list(ex.map(speak, range(len(sentences))))
+            sent_wavs = [x[0] for x in spoken]
+            sent_words = [x[1] for x in spoken]
+
+            raw_lines = [ln for ln in job["script"].replace("\r", "").split("\n")]
+            para_ends = set()
+            # sentences that end a paragraph get a longer pause
+            joined = "\n".join(raw_lines)
+            for i, sent in enumerate(sentences):
+                pos = joined.find(sent)
+                if pos >= 0 and joined[pos + len(sent):pos + len(sent) + 2] == "\n\n":
+                    para_ends.add(i)
+
+            pieces, timeline, offset = [], [], 0.0
+            pauses = {}
+            for i, (sent, w) in enumerate(zip(sentences, sent_wavs)):
                 d = media_duration(w)
-                if not words:
-                    words = even_words(t, 0.0, d)
-                all_words += [(offset + a, offset + b, wd) for a, b, wd in words]
-                wavs.append(w)
+                timeline.append((offset, offset + d))
+                pieces.append(w)
                 offset += d
-                if i < len(chunks) - 1:
-                    wavs.append(pause)
-                    offset += pause_d
-            concat_files(wavs, narration, list_name="alist.txt")
+                if i < len(sentences) - 1:
+                    pd = 0.8 if i in para_ends else pause_after(sent)
+                    if pd not in pauses:
+                        pauses[pd] = work / f"pause_{int(pd * 100)}.wav"
+                        run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",
+                             "-t", f"{pd:.2f}", "-c:a", "pcm_s16le", pauses[pd]])
+                    pieces.append(pauses[pd])
+                    offset += media_duration(pauses[pd])
+            concat_files(pieces, narration, list_name="alist.txt")
             total = media_duration(narration)
-            log(f"{len(chunks)} audio parts, {len(all_words)} words")
+            log(f"{len(sentences)} sentences, {total:.1f} s")
+
+            # captions: each sentence split at its own commas / खड़ी पाई, timed inside the sentence
+            exact = 0
+            for sent, (st, en), words in zip(sentences, timeline, sent_words):
+                caps = phrase_captions(sent, st, en, cap_words)
+                # if Microsoft gave one timing per word, use the real word times
+                if words and len(words) == len(sent.split()):
+                    lead = words[0][0]
+                    k, timed = 0, []
+                    for _a, _b, txt in caps:
+                        n = len(txt.split())
+                        a = st + max(0.0, words[k][0] - lead)
+                        b = st + max(0.0, words[k + n - 1][1] - lead)
+                        timed.append((a, min(b, en), txt))
+                        k += n
+                    caps = timed
+                    exact += 1
+                captions += caps
+            log(f"captions: exact word timing for {exact}/{len(sentences)} sentences")
+
+            # scenes: whole sentences; a very long sentence is split by phrases (picture only)
             target = 4.0 if vertical else 8.0
-            texts, scene_durs = cut_scenes(all_words, total, target)
-            captions = captions_from_words(all_words, 0.0, cap_words)
+            texts, starts = [], []
+            cur_t, cur_s = [], None
+            for sent, (st, en) in zip(sentences, timeline):
+                if en - st > target * 2:
+                    if cur_t:
+                        texts.append(" ".join(cur_t))
+                        starts.append(cur_s)
+                        cur_t, cur_s = [], None
+                    for c_st, _c_en, c_txt in phrase_captions(sent, st, en, 40):
+                        if starts and c_st - starts[-1] < target and texts:
+                            texts[-1] += " " + c_txt
+                        else:
+                            texts.append(c_txt)
+                            starts.append(c_st)
+                    continue
+                if cur_s is None:
+                    cur_s = st
+                cur_t.append(sent)
+                if en - cur_s >= target * 0.7:
+                    texts.append(" ".join(cur_t))
+                    starts.append(cur_s)
+                    cur_t, cur_s = [], None
+            if cur_t:
+                texts.append(" ".join(cur_t))
+                starts.append(cur_s)
+            starts[0] = 0.0
+            scene_durs = [b2 - a2 for a2, b2 in zip(starts, starts[1:] + [total])]
 
         log(f"{len(texts)} scenes, {total:.1f} s")
         progress(f"दृश्य खोजे जा रहे हैं ({len(texts)})")

@@ -115,7 +115,11 @@ Deno.serve(async (req) => {
         }
         const { data, error } = await db
           .from("transcripts")
-          .insert({ url: u.toString(), platform: detectPlatform(u) })
+          .insert({
+            url: u.toString(),
+            platform: detectPlatform(u),
+            include_lyrics: body.lyrics === true,
+          })
           .select("id")
           .single();
         if (error) throw error;
@@ -130,7 +134,7 @@ Deno.serve(async (req) => {
       case "list": {
         const { data, error } = await db
           .from("transcripts")
-          .select("id,url,platform,title,status,error,created_at,updated_at,transcript")
+          .select("id,url,platform,title,status,error,include_lyrics,created_at,updated_at,transcript")
           .order("created_at", { ascending: false })
           .limit(100);
         if (error) throw error;

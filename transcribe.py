@@ -52,8 +52,18 @@ Rules:
 5. Start a new paragraph when the topic or speaker changes.
 6. Write numbers as digits (for example 250, 10%).
 7. If some words are not clear, write [अस्पष्ट] at that place.
-8. Ignore background music and song lyrics; transcribe only spoken words.
+{music_rule}
 9. If there is no speech at all, output only: [कोई बोली नहीं]"""
+
+MUSIC_RULE_SPEECH = "8. Ignore background music and song lyrics; transcribe only spoken words."
+MUSIC_RULE_LYRICS = (
+    "8. Also write the words of songs, bhajans, mantras and chants that are sung, exactly as sung, "
+    "in Devanagari, line by line. Treat sung words like spoken words for rules 2 and 3."
+)
+
+
+def build_prompt(include_lyrics: bool) -> str:
+    return PROMPT.replace("{music_rule}", MUSIC_RULE_LYRICS if include_lyrics else MUSIC_RULE_SPEECH)
 
 
 # ---------------------------------------------------------------- Supabase --
@@ -244,9 +254,9 @@ def gemini_delete(name):
 
 
 # ------------------------------------------------------------- strategies --
-def transcribe_youtube_link(url, duration):
+def transcribe_youtube_link(url, duration, prompt):
     if not duration or duration <= CHUNK_SECONDS * 1.5:
-        return gemini_generate([{"file_data": {"file_uri": url}}, {"text": PROMPT}])
+        return gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}])
     pieces = []
     start = 0
     while start < duration:
@@ -259,7 +269,7 @@ def transcribe_youtube_link(url, duration):
                         "file_data": {"file_uri": url},
                         "video_metadata": {"start_offset": f"{start}s", "end_offset": f"{end}s"},
                     },
-                    {"text": PROMPT},
+                    {"text": prompt},
                 ]
             )
         )
@@ -267,7 +277,7 @@ def transcribe_youtube_link(url, duration):
     return "\n\n".join(pieces)
 
 
-def transcribe_by_download(url):
+def transcribe_by_download(url, prompt):
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         run(ytdlp_base() + ["-f", "bestaudio/best", "-o", str(td / "src.%(ext)s"), url], timeout=1800)
@@ -294,7 +304,7 @@ def transcribe_by_download(url):
             try:
                 texts.append(
                     gemini_generate(
-                        [{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}}, {"text": PROMPT}]
+                        [{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}}, {"text": prompt}]
                     )
                 )
             finally:
@@ -320,14 +330,18 @@ def main():
             sb_update(title=title[:300])
         log(f"title={title!r} duration={duration}")
 
+        include_lyrics = bool(job.get("include_lyrics"))
+        prompt = build_prompt(include_lyrics)
+        log(f"include_lyrics={include_lyrics}")
+
         if platform == "youtube":
             try:
-                text = transcribe_youtube_link(url, duration)
+                text = transcribe_youtube_link(url, duration, prompt)
             except Exception as e:  # noqa: BLE001
                 log("YouTube link mode failed, trying download:", str(e)[-300:])
-                text = transcribe_by_download(url)
+                text = transcribe_by_download(url, prompt)
         else:
-            text = transcribe_by_download(url)
+            text = transcribe_by_download(url, prompt)
 
         text = clean(text)
         sb_update(status="done", transcript=text, error=None)

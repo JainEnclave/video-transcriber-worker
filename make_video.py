@@ -488,7 +488,9 @@ def pick_stock_image(queries, vertical, dest):
     return None
 
 
-_poll_lock_time = [0.0]
+import threading
+
+_poll_lock = threading.Lock()  # Pollinations allows few requests at a time: go one by one
 
 
 def ai_image(prompt, W, H, dest):
@@ -499,24 +501,23 @@ def ai_image(prompt, W, H, dest):
     urls = []
     if POLLINATIONS_KEY:
         urls.append(("https://gen.pollinations.ai/image/" + quote(full),
-                     {"Authorization": f"Bearer {POLLINATIONS_KEY}"}))
-    urls.append(("https://image.pollinations.ai/prompt/" + quote(full), {}))
-    for url, headers in urls:
-        for attempt in range(2):
-            try:
-                if not headers:  # anonymous tier: 1 request / 15 s
-                    wait = 16 - (time.time() - _poll_lock_time[0])
-                    if wait > 0:
-                        time.sleep(wait)
-                    _poll_lock_time[0] = time.time()
-                r = requests.get(url, params=params, headers={**UA, **headers}, timeout=180)
-                if r.ok and r.headers.get("content-type", "").startswith("image") and len(r.content) > 5000:
-                    dest.write_bytes(r.content)
-                    return "image"
-                log(f"pollinations HTTP {r.status_code}")
-            except Exception as e:  # noqa: BLE001
-                log("pollinations failed", e)
-            time.sleep(3)
+                     {"Authorization": f"Bearer {POLLINATIONS_KEY}"}, 2))
+    urls.append(("https://image.pollinations.ai/prompt/" + quote(full), {}, 16))
+    with _poll_lock:
+        for url, headers, gap in urls:
+            for attempt in range(4):
+                try:
+                    r = requests.get(url, params=params, headers={**UA, **headers}, timeout=180)
+                    if r.ok and r.headers.get("content-type", "").startswith("image") and len(r.content) > 5000:
+                        dest.write_bytes(r.content)
+                        time.sleep(gap)
+                        return "image"
+                    log(f"pollinations HTTP {r.status_code}: {r.text[:150]!r}")
+                    if r.status_code in (401, 402, 403):
+                        break  # key problem / no credit: try the next route
+                except Exception as e:  # noqa: BLE001
+                    log("pollinations failed", e)
+                time.sleep(gap + 10 * (attempt + 1))
     return None
 
 
@@ -577,6 +578,9 @@ def make_music(total, work: Path, non_commercial: bool):
                 "fields": "id,name,previews,license", "page_size": 15, "token": FREESOUND_KEY,
             }, timeout=30)
             res = r.json().get("results", []) if r.ok else []
+            # avoid tracks with singing / speech, they clash with the narration
+            res = [x for x in res if not re.search(r"vocal|voice|sing|choir|speech|talk|chant",
+                                                   x.get("name", ""), re.I)]
             if res:
                 pick = random.choice(res[:10])
                 dst = download(pick["previews"]["preview-hq-mp3"], work / "music_src.mp3")

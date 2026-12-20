@@ -117,14 +117,18 @@ async function geminiText(prompt: string): Promise<string> {
   throw new Error("Gemini अभी जवाब नहीं दे रहा (" + last + ")। थोड़ी देर बाद कोशिश करें।");
 }
 
-const LENGTHS: Record<string, string> = {
-  reel: "a short reel of 30 to 60 seconds (about 90 to 150 words)",
-  "3": "about 3 minutes (about 400 words)",
-  "5": "about 5 minutes (about 650 words)",
-  "10": "about 10 minutes (about 1300 words)",
-  "15": "about 15 minutes (about 1900 words)",
-  "20": "about 20 minutes (about 2500 words)",
+// Hindi narration runs at about 2.3 words per second
+const LENGTHS: Record<string, { desc: string; max: number }> = {
+  reel: { desc: "a short reel of 30 to 60 seconds", max: 130 },
+  "3": { desc: "about 3 minutes", max: 420 },
+  "5": { desc: "about 5 minutes", max: 690 },
+  "10": { desc: "about 10 minutes", max: 1380 },
+  "15": { desc: "about 15 minutes", max: 2070 },
+  "20": { desc: "about 20 minutes", max: 2760 },
 };
+
+const wordCount = (t: string) => t.split(/\s+/).filter(Boolean).length;
+const clean = (t: string) => t.replace(/^```[a-z]*\s*|\s*```$/g, "").trim();
 
 const VOICES = ["ai_male", "ai_female", "own_recording", "own_clone"];
 
@@ -228,15 +232,26 @@ Deno.serve(async (req) => {
       case "write_script": {
         const topic = String(body.topic ?? "").trim();
         if (!topic) return json({ error: "विषय लिखें" }, 400);
-        const length = LENGTHS[String(body.length ?? "reel")] ?? LENGTHS.reel;
-        const script = await geminiText(
-          `Write a narration script in simple, natural Hindi (Devanagari script) for a social media video on this topic: "${topic}".\n` +
-            `Length: ${length}.\n` +
-            "Rules: start with a strong hook line; speak directly to the viewer; short clear sentences; " +
-            "factually careful and respectful; no headings, no scene directions, no emojis, no hashtags, " +
-            "no speaker labels; write numbers as words where natural. Output only the script text.",
+        const len = LENGTHS[String(body.length ?? "reel")] ?? LENGTHS.reel;
+        const min = Math.round(len.max * 0.75);
+        let script = clean(
+          await geminiText(
+            `Write a narration script in simple, natural Hindi (Devanagari script) for a social media video on this topic: "${topic}".\n` +
+              `Length: ${len.desc}. STRICT LIMIT: between ${min} and ${len.max} words in total. Count carefully.\n` +
+              "Rules: start with a strong hook line; speak directly to the viewer; short clear sentences; " +
+              "factually careful and respectful; no headings, no scene directions, no emojis, no hashtags, " +
+              "no speaker labels; write numbers as words where natural. Output only the script text.",
+          ),
         );
-        return json({ script: script.replace(/^```[a-z]*\s*|\s*```$/g, "").trim() });
+        if (wordCount(script) > len.max * 1.15) {
+          script = clean(
+            await geminiText(
+              `Shorten this Hindi narration script to at most ${len.max} words. Keep the hook, the meaning ` +
+                `and the style; keep it in Devanagari. Output only the shortened script.\n\n${script}`,
+            ),
+          );
+        }
+        return json({ script, words: wordCount(script) });
       }
 
       case "upload_url": {

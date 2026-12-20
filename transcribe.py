@@ -23,7 +23,7 @@ import requests
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
-GEMINI_KEY = os.environ["GEMINI_API_KEY"].strip()
+GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
 JOB_ID = os.environ["JOB_ID"]
 COOKIES_FILE = os.environ.get("COOKIES_FILE") or None
 
@@ -115,12 +115,31 @@ def sb_update(**fields):
 
 
 # ----------------------------------------------------------------- helpers --
+# The worker repo is public, so its run logs are public too.
+# Logs keep only ids, numbers and status: links and Hindi text are hidden.
+_LINK = re.compile(r"https?://\S+|www\.\S+")
+_HINDI = re.compile(r"[\u0900-\u097F][\u0900-\u097F\s,.;:!?'\"()\-]*")
+
+
+def private(text) -> str:
+    text = _LINK.sub("<link>", str(text))
+    return _HINDI.sub("<hindi>", text)
+
+
+def mask(value):
+    """Ask GitHub to hide this value everywhere in the log."""
+    for line in str(value or "").splitlines():
+        line = line.strip()
+        if len(line) >= 4:
+            print(f"::add-mask::{line}", flush=True)
+
+
 def log(*a):
-    print(*a, flush=True)
+    print(private(" ".join(str(x) for x in a)), flush=True)
 
 
 def run(cmd, timeout=1800):
-    log("$", " ".join(str(c) for c in cmd))
+    log("$", cmd[0] if cmd else "")
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
         raise RuntimeError((p.stderr or p.stdout or "command failed").strip()[-1500:])
@@ -401,7 +420,8 @@ def clean(text: str) -> str:
 def main():
     job = sb_get_job()
     url, platform = job["url"], job.get("platform") or "other"
-    log(f"Job {JOB_ID}: {platform} {url}")
+    mask(url)
+    log(f"Job {JOB_ID}: {platform}")
     sb_update(status="processing", error=None)
 
     try:
@@ -414,8 +434,9 @@ def main():
         else:
             title, duration = get_info(url)
         if title:
+            mask(title)
             sb_update(title=title[:300])
-        log(f"title={title!r} duration={duration}")
+        log(f"title found={bool(title)} duration={duration}")
 
         include_lyrics = bool(job.get("include_lyrics"))
         prompt = build_prompt(include_lyrics)

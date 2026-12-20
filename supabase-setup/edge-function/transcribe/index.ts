@@ -1,22 +1,30 @@
-// Supabase Edge Function: "transcribe"
-// Deploy from Supabase Dashboard > Edge Functions > Deploy a new function > Via Editor.
-// Name the function exactly: transcribe
-// Turn OFF "Verify JWT" for this function (the app checks a PIN instead).
+// Supabase Edge Function (deployed with the name "bright-api")
+// Deploy: Supabase Dashboard > Edge Functions > bright-api > Code > paste > Deploy.
+// "Verify JWT" must stay OFF (the app uses its own PIN login).
 //
 // Secrets needed (Edge Functions > Secrets):
-//   APP_PIN       the PIN that opens the app
+//   APP_PIN       the admin PIN (6 digits)
 //   GITHUB_TOKEN  fine-grained token with Actions: Read and write on the worker repo
 //   GITHUB_REPO   JainEnclave/video-transcriber-worker
 //   GEMINI_API_KEY (for writing a script from a topic)
 // SUPABASE_URL and the server key (SUPABASE_SECRET_KEYS / SUPABASE_SERVICE_ROLE_KEY)
 // are provided by Supabase automatically.
+//
+// Users: each user logs in with their own PIN (made by the admin). Users get a
+// daily quota (FREE_T transcripts + FREE_V reels, reset at midnight India time),
+// then any extra credits the admin added. Users' items are deleted after 48 hours.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 
+const FREE_T = 3; // free transcripts per user per day
+const FREE_V = 1; // free reels per user per day
+const USER_KEEP_HOURS = 48;
+const USER_MAX_WORDS = 150; // about 60 seconds of narration
+const MAX_FAILS = 5; // wrong PINs allowed per 15 minutes from one network
+
 const cors = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers":
-    "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 
@@ -25,6 +33,12 @@ const json = (body: unknown, status = 200) =>
     status,
     headers: { ...cors, "Content-Type": "application/json" },
   });
+
+class HttpError extends Error {
+  constructor(public status: number, message: string) {
+    super(message);
+  }
+}
 
 // New projects: secret keys arrive as a JSON dictionary (SUPABASE_SECRET_KEYS).
 // Older projects: the legacy SUPABASE_SERVICE_ROLE_KEY. Use whichever exists.
@@ -43,11 +57,29 @@ const db = createClient(Deno.env.get("SUPABASE_URL")!, serverKey(), {
   auth: { persistSession: false },
 });
 
-function samePin(a: string, b: string) {
+// ------------------------------------------------------------ helpers --
+function sameText(a: string, b: string) {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
+}
+
+async function sha256(text: string): Promise<string> {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomHex(bytes: number) {
+  const a = new Uint8Array(bytes);
+  crypto.getRandomValues(a);
+  return [...a].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function randomPin(): string {
+  const a = new Uint32Array(1);
+  crypto.getRandomValues(a);
+  return String(a[0] % 1_000_000).padStart(6, "0");
 }
 
 function detectPlatform(u: URL): string {
@@ -79,7 +111,6 @@ async function dispatch(jobId: string, workflow = "transcribe.yml"): Promise<str
   if (r.status === 204) return null;
   return `GitHub ने काम शुरू नहीं किया (HTTP ${r.status}): ${(await r.text()).slice(0, 200)}`;
 }
-
 
 const GEMINI_MODELS = ["gemini-flash-latest", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash"];
 
@@ -132,6 +163,324 @@ const clean = (t: string) => t.replace(/^```[a-z]*\s*|\s*```$/g, "").trim();
 
 const VOICES = ["ai_male", "ai_female", "own_recording", "own_clone"];
 
+// ------------------------------------------------------------ session --
+type Me = { isAdmin: boolean; userId: string | null; name: string };
+
+const ADMIN_NAME = "Admin";
+
+async function logActivity(me: Me | null, action: string, detail?: Record<string, unknown>) {
+  try {
+    await db.from("activity").insert({
+      user_id: me?.userId ?? null,
+      actor: me?.name ?? "?",
+      action,
+      detail: detail ?? null,
+    });
+  } catch (e) {
+    console.error("activity", e);
+  }
+}
+
+function clientIp(req: Request) {
+  return (req.headers.get("x-forwarded-for") ?? "").split(",")[0].trim() || "unknown";
+}
+
+async function findUserByPin(pin: string) {
+  const { data, error } = await db.from("app_users").select("id,name,active,pin_salt,pin_hash");
+  if (error) throw error;
+  for (const u of data ?? []) {
+    if (sameText(await sha256(u.pin_salt + pin), u.pin_hash)) return u;
+  }
+  return null;
+}
+
+async function login(req: Request, pin: string) {
+  const ipHash = await sha256("ip:" + clientIp(req));
+  const since = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  const { count } = await db
+    .from("login_attempts")
+    .select("id", { count: "exact", head: true })
+    .eq("ip_hash", ipHash)
+    .eq("ok", false)
+    .gte("created_at", since);
+  if ((count ?? 0) >= MAX_FAILS)
+    return json({ error: "बहुत बार गलत PIN डाला गया। 15 मिनट बाद कोशिश करें।" }, 429);
+
+  const appPin = Deno.env.get("APP_PIN") ?? "";
+  let me: Me | null = null;
+  if (/^\d{4,8}$/.test(pin)) {
+    if (appPin && sameText(pin, appPin)) {
+      me = { isAdmin: true, userId: null, name: ADMIN_NAME };
+    } else {
+      const u = await findUserByPin(pin);
+      if (u && !u.active) {
+        await db.from("login_attempts").insert({ ip_hash: ipHash, ok: true });
+        return json({ error: "यह account अभी बंद है। Admin से संपर्क करें।" }, 403);
+      }
+      if (u) me = { isAdmin: false, userId: u.id, name: u.name };
+    }
+  }
+  await db.from("login_attempts").insert({ ip_hash: ipHash, ok: !!me });
+  if (!me) {
+    await new Promise((r) => setTimeout(r, 1200));
+    return json({ error: "गलत PIN" }, 401);
+  }
+  const token = randomHex(32);
+  await db.from("app_sessions").insert({
+    token_hash: await sha256(token),
+    user_id: me.userId,
+    is_admin: me.isAdmin,
+  });
+  if (me.userId) await db.from("app_users").update({ last_seen_at: new Date().toISOString() }).eq("id", me.userId);
+  await logActivity(me, "login");
+  return json({ token, role: me.isAdmin ? "admin" : "user", name: me.name });
+}
+
+async function authenticate(token: string): Promise<Me> {
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new HttpError(401, "फिर से PIN डालें");
+  const hash = await sha256(token);
+  const { data: s } = await db
+    .from("app_sessions")
+    .select("user_id,is_admin,last_used_at")
+    .eq("token_hash", hash)
+    .maybeSingle();
+  if (!s) throw new HttpError(401, "फिर से PIN डालें");
+  let me: Me;
+  if (s.is_admin) {
+    me = { isAdmin: true, userId: null, name: ADMIN_NAME };
+  } else {
+    const { data: u } = await db.from("app_users").select("id,name,active").eq("id", s.user_id).maybeSingle();
+    if (!u || !u.active) {
+      await db.from("app_sessions").delete().eq("token_hash", hash);
+      throw new HttpError(401, "यह account अभी बंद है");
+    }
+    me = { isAdmin: false, userId: u.id, name: u.name };
+  }
+  // note "last seen" at most every 10 minutes
+  if (Date.now() - new Date(s.last_used_at).getTime() > 10 * 60 * 1000) {
+    const now = new Date().toISOString();
+    await db.from("app_sessions").update({ last_used_at: now }).eq("token_hash", hash);
+    if (me.userId) await db.from("app_users").update({ last_seen_at: now }).eq("id", me.userId);
+  }
+  return me;
+}
+
+// ------------------------------------------------------------ quota --
+async function quota(userId: string) {
+  const { data, error } = await db.rpc("quota_summary", { p_user: userId, p_free_t: FREE_T, p_free_v: FREE_V });
+  if (error) throw error;
+  return data;
+}
+
+async function takeQuota(me: Me, kind: "transcript" | "video", jobId: string) {
+  if (me.isAdmin || !me.userId) return;
+  const { data, error } = await db.rpc("consume_quota", {
+    p_user: me.userId,
+    p_kind: kind,
+    p_job: jobId,
+    p_free: kind === "transcript" ? FREE_T : FREE_V,
+  });
+  if (error) throw error;
+  if (data === "none") {
+    throw new HttpError(
+      429,
+      kind === "transcript"
+        ? `आज के ${FREE_T} transcript पूरे हो गए, और extra credit नहीं है। कल फिर कोशिश करें।`
+        : `आज का ${FREE_V} video पूरा हो गया, और extra credit नहीं है। कल फिर कोशिश करें।`,
+    );
+  }
+}
+
+async function giveBackQuota(jobId: string) {
+  await db.from("usage").delete().eq("job_id", jobId);
+}
+
+// ------------------------------------------------------------ cleanup --
+// Users' transcripts and videos are deleted 48 hours after they were made.
+async function cleanupIfDue() {
+  const { data: st } = await db.from("app_state").select("value").eq("key", "cleanup").maybeSingle();
+  if (st && Date.now() - Number(st.value) < 15 * 60 * 1000) return;
+  await db.from("app_state").upsert({ key: "cleanup", value: String(Date.now()), updated_at: new Date().toISOString() });
+  const cutoff = new Date(Date.now() - USER_KEEP_HOURS * 3600 * 1000).toISOString();
+  try {
+    const { data: vids } = await db
+      .from("videos")
+      .select("id,storage,video_path,recording_path")
+      .not("user_id", "is", null)
+      .lt("created_at", cutoff);
+    for (const v of vids ?? []) {
+      if (v.storage === "supabase" && v.video_path) await db.storage.from("videos").remove([v.video_path]);
+      if (v.recording_path) await db.storage.from("recordings").remove([v.recording_path]);
+      await db.from("videos").delete().eq("id", v.id);
+    }
+    await db.from("transcripts").delete().not("user_id", "is", null).lt("created_at", cutoff);
+    const dayAgo = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    await db.from("login_attempts").delete().lt("created_at", dayAgo);
+  } catch (e) {
+    console.error("cleanup", e);
+  }
+}
+
+// ------------------------------------------------------------ scope --
+function userCutoff() {
+  return new Date(Date.now() - USER_KEEP_HOURS * 3600 * 1000).toISOString();
+}
+
+async function ownedRow(table: "transcripts" | "videos", id: string, me: Me, cols = "*") {
+  if (!id) throw new HttpError(400, "id नहीं मिला");
+  // deno-lint-ignore no-explicit-any
+  const { data, error } = await db.from(table).select(cols).eq("id", id).maybeSingle<any>();
+  if (error) throw error;
+  if (!data) throw new HttpError(404, "नहीं मिला");
+  if (!me.isAdmin) {
+    // deno-lint-ignore no-explicit-any
+    const { data: own } = await db.from(table).select("user_id,created_at").eq("id", id).single<any>();
+    if (own.user_id !== me.userId || own.created_at < userCutoff()) throw new HttpError(404, "नहीं मिला");
+  }
+  return data;
+}
+
+async function userNames(): Promise<Record<string, string>> {
+  const { data } = await db.from("app_users").select("id,name");
+  return Object.fromEntries((data ?? []).map((u) => [u.id, u.name]));
+}
+
+function ownerFolder(me: Me) {
+  return me.isAdmin ? "" : `${me.userId}/`;
+}
+
+// ------------------------------------------------------------ admin --
+async function newUniquePin(): Promise<string> {
+  const appPin = Deno.env.get("APP_PIN") ?? "";
+  const { data } = await db.from("app_users").select("pin_salt,pin_hash");
+  for (let i = 0; i < 50; i++) {
+    const pin = randomPin();
+    if (pin === appPin || /^(\d)\1{5}$/.test(pin) || pin === "123456") continue;
+    let used = false;
+    for (const u of data ?? []) {
+      if (sameText(await sha256(u.pin_salt + pin), u.pin_hash)) {
+        used = true;
+        break;
+      }
+    }
+    if (!used) return pin;
+  }
+  throw new Error("नया PIN नहीं बन पाया, फिर कोशिश करें");
+}
+
+async function adminAction(action: string, body: Record<string, unknown>, me: Me) {
+  const id = typeof body.id === "string" ? body.id : "";
+  switch (action) {
+    case "admin_users": {
+      const { data, error } = await db
+        .from("app_users")
+        .select("id,name,mobile,active,created_at,last_seen_at")
+        .order("created_at", { ascending: true });
+      if (error) throw error;
+      const users = await Promise.all((data ?? []).map(async (u) => ({ ...u, quota: await quota(u.id) })));
+      return json({ users });
+    }
+
+    case "admin_add_user": {
+      const name = String(body.name ?? "").trim().slice(0, 60);
+      const mobile = String(body.mobile ?? "").replace(/[^\d+]/g, "").slice(0, 15) || null;
+      if (!name) return json({ error: "नाम लिखें" }, 400);
+      const pin = await newUniquePin();
+      const salt = randomHex(16);
+      const { data, error } = await db
+        .from("app_users")
+        .insert({ name, mobile, pin_salt: salt, pin_hash: await sha256(salt + pin) })
+        .select("id")
+        .single();
+      if (error) throw error;
+      await logActivity(me, "admin_add_user", { user: name });
+      return json({ id: data.id, pin });
+    }
+
+    case "admin_reset_pin": {
+      if (!id) return json({ error: "id नहीं मिला" }, 400);
+      const pin = await newUniquePin();
+      const salt = randomHex(16);
+      const { data: u, error } = await db
+        .from("app_users")
+        .update({ pin_salt: salt, pin_hash: await sha256(salt + pin) })
+        .eq("id", id)
+        .select("name")
+        .single();
+      if (error) throw error;
+      await db.from("app_sessions").delete().eq("user_id", id);
+      await logActivity(me, "admin_reset_pin", { user: u.name });
+      return json({ pin });
+    }
+
+    case "admin_update_user": {
+      if (!id) return json({ error: "id नहीं मिला" }, 400);
+      const patch: Record<string, unknown> = {};
+      if (typeof body.active === "boolean") patch.active = body.active;
+      if (typeof body.name === "string" && body.name.trim()) patch.name = body.name.trim().slice(0, 60);
+      if (typeof body.mobile === "string") patch.mobile = body.mobile.replace(/[^\d+]/g, "").slice(0, 15) || null;
+      const { data: u, error } = await db.from("app_users").update(patch).eq("id", id).select("name").single();
+      if (error) throw error;
+      if (patch.active === false) await db.from("app_sessions").delete().eq("user_id", id);
+      await logActivity(me, "admin_update_user", { user: u.name, ...patch });
+      return json({ ok: true });
+    }
+
+    case "admin_add_credit": {
+      const userId = String(body.user_id ?? "");
+      const kind = body.kind === "video" ? "video" : body.kind === "transcript" ? "transcript" : "";
+      const amount = Math.floor(Number(body.amount));
+      const validTill = String(body.valid_till ?? "");
+      if (!userId || !kind) return json({ error: "User और प्रकार चुनें" }, 400);
+      if (!(amount > 0 && amount <= 1000)) return json({ error: "Credits की गिनती सही डालें" }, 400);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(validTill)) return json({ error: "मान्य तारीख चुनें" }, 400);
+      const { data: u } = await db.from("app_users").select("name").eq("id", userId).single();
+      const { error } = await db.from("credits").insert({
+        user_id: userId,
+        kind,
+        amount,
+        valid_till: validTill,
+        note: String(body.note ?? "").slice(0, 200) || null,
+      });
+      if (error) throw error;
+      await logActivity(me, "admin_add_credit", { user: u?.name, kind, amount, valid_till: validTill });
+      return json({ ok: true });
+    }
+
+    case "admin_credits": {
+      const userId = String(body.user_id ?? "");
+      const { data, error } = await db
+        .from("credits")
+        .select("id,kind,amount,valid_till,note,created_at")
+        .eq("user_id", userId)
+        .order("created_at", { ascending: false });
+      if (error) throw error;
+      const ids = (data ?? []).map((c) => c.id);
+      const used: Record<string, number> = {};
+      if (ids.length) {
+        const { data: us } = await db.from("usage").select("credit_id").in("credit_id", ids).eq("refunded", false);
+        for (const r of us ?? []) used[r.credit_id] = (used[r.credit_id] ?? 0) + 1;
+      }
+      return json({ credits: (data ?? []).map((c) => ({ ...c, used: used[c.id] ?? 0 })) });
+    }
+
+    case "admin_activity": {
+      let q = db
+        .from("activity")
+        .select("id,user_id,actor,action,detail,created_at")
+        .order("created_at", { ascending: false })
+        .limit(Math.min(Number(body.limit) || 200, 500));
+      if (body.user_id === "admin") q = q.is("user_id", null);
+      else if (typeof body.user_id === "string" && body.user_id) q = q.eq("user_id", body.user_id);
+      const { data, error } = await q;
+      if (error) throw error;
+      return json({ items: data ?? [] });
+    }
+  }
+  return json({ error: "Unknown action" }, 400);
+}
+
+// ------------------------------------------------------------ main --
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
   if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
@@ -142,21 +491,34 @@ Deno.serve(async (req) => {
   } catch {
     return json({ error: "Bad request" }, 400);
   }
-
-  const appPin = Deno.env.get("APP_PIN") ?? "";
-  const pin = String(body.pin ?? "");
-  if (!appPin || !samePin(pin, appPin)) {
-    await new Promise((r) => setTimeout(r, 1500)); // slow down guessing
-    return json({ error: "गलत PIN" }, 401);
-  }
-
   const action = String(body.action ?? "");
-  const id = typeof body.id === "string" ? body.id : "";
 
   try {
+    if (action === "login") return await login(req, String(body.pin ?? ""));
+
+    const me = await authenticate(String(body.token ?? ""));
+    await cleanupIfDue();
+    const id = typeof body.id === "string" ? body.id : "";
+
+    if (action.startsWith("admin_")) {
+      if (!me.isAdmin) return json({ error: "यह सिर्फ़ Admin के लिए है" }, 403);
+      return await adminAction(action, body, me);
+    }
+
     switch (action) {
-      case "ping":
+      case "me":
+        return json({
+          role: me.isAdmin ? "admin" : "user",
+          name: me.name,
+          quota: me.userId ? await quota(me.userId) : null,
+          keep_hours: me.isAdmin ? null : USER_KEEP_HOURS,
+        });
+
+      case "logout": {
+        await db.from("app_sessions").delete().eq("token_hash", await sha256(String(body.token)));
+        await logActivity(me, "logout");
         return json({ ok: true });
+      }
 
       case "submit": {
         let u: URL;
@@ -166,59 +528,68 @@ Deno.serve(async (req) => {
         } catch {
           return json({ error: "सही video link डालें (https:// से शुरू)" }, 400);
         }
-        const { data, error } = await db
-          .from("transcripts")
-          .insert({
-            url: u.toString(),
-            platform: detectPlatform(u),
-            include_lyrics: body.lyrics === true,
-          })
-          .select("id")
-          .single();
-        if (error) throw error;
-        const err = await dispatch(data.id);
+        const jobId = crypto.randomUUID();
+        await takeQuota(me, "transcript", jobId);
+        const { error } = await db.from("transcripts").insert({
+          id: jobId,
+          url: u.toString(),
+          platform: detectPlatform(u),
+          include_lyrics: body.lyrics === true,
+          user_id: me.userId,
+        });
+        if (error) {
+          await giveBackQuota(jobId);
+          throw error;
+        }
+        await logActivity(me, "transcript_submit", { id: jobId, platform: detectPlatform(u), url: u.toString() });
+        const err = await dispatch(jobId);
         if (err) {
-          await db.from("transcripts").update({ status: "error", error: err }).eq("id", data.id);
+          await db.from("transcripts").update({ status: "error", error: err }).eq("id", jobId);
           return json({ error: err }, 502);
         }
-        return json({ id: data.id });
+        return json({ id: jobId });
       }
 
       case "list": {
-        const { data, error } = await db
+        let q = db
           .from("transcripts")
-          .select("id,url,platform,title,status,error,include_lyrics,created_at,updated_at,transcript")
+          .select("id,url,platform,title,status,error,include_lyrics,created_at,updated_at,transcript,user_id")
           .order("created_at", { ascending: false })
           .limit(100);
+        if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
+        const { data, error } = await q;
         if (error) throw error;
-        const items = (data ?? []).map(({ transcript, ...rest }) => ({
+        const names = me.isAdmin ? await userNames() : {};
+        const items = (data ?? []).map(({ transcript, user_id, ...rest }) => ({
           ...rest,
+          owner: me.isAdmin ? (user_id ? names[user_id] ?? "?" : null) : null,
           preview: transcript ? transcript.slice(0, 160) : null,
         }));
         return json({ items });
       }
 
       case "get": {
-        if (!id) return json({ error: "id नहीं मिला" }, 400);
-        const { data, error } = await db.from("transcripts").select("*").eq("id", id).single();
-        if (error) throw error;
-        return json({ item: data });
+        const item = await ownedRow("transcripts", id, me);
+        return json({ item });
       }
 
       case "delete": {
-        if (!id) return json({ error: "id नहीं मिला" }, 400);
+        const row = await ownedRow("transcripts", id, me, "id,title");
         const { error } = await db.from("transcripts").delete().eq("id", id);
         if (error) throw error;
+        await logActivity(me, "transcript_delete", { id, title: row.title });
         return json({ ok: true });
       }
 
       case "retry": {
-        if (!id) return json({ error: "id नहीं मिला" }, 400);
+        const row = await ownedRow("transcripts", id, me, "id,user_id");
+        if (row.user_id) await takeQuota(me, "transcript", id);
         const { error } = await db
           .from("transcripts")
           .update({ status: "pending", error: null, updated_at: new Date().toISOString() })
           .eq("id", id);
         if (error) throw error;
+        await logActivity(me, "transcript_retry", { id });
         const err = await dispatch(id);
         if (err) {
           await db.from("transcripts").update({ status: "error", error: err }).eq("id", id);
@@ -227,12 +598,12 @@ Deno.serve(async (req) => {
         return json({ ok: true });
       }
 
-
-      // ---------------- Phase 2: script -> video ----------------
+      // ---------------- script -> video ----------------
       case "write_script": {
         const topic = String(body.topic ?? "").trim();
         if (!topic) return json({ error: "विषय लिखें" }, 400);
-        const len = LENGTHS[String(body.length ?? "reel")] ?? LENGTHS.reel;
+        const lengthKey = me.isAdmin ? String(body.length ?? "reel") : "reel";
+        const len = LENGTHS[lengthKey] ?? LENGTHS.reel;
         const min = Math.round(len.max * 0.75);
         let script = clean(
           await geminiText(
@@ -251,31 +622,35 @@ Deno.serve(async (req) => {
             ),
           );
         }
+        await logActivity(me, "write_script", { topic: topic.slice(0, 200), length: lengthKey });
         return json({ script, words: wordCount(script) });
       }
 
       case "upload_url": {
         const kind = String(body.kind ?? "");
         const ext = String(body.ext ?? "mp3").replace(/[^a-z0-9]/gi, "").slice(0, 5) || "mp3";
+        const folder = ownerFolder(me);
         let bucket: string, path: string;
         if (kind === "recording") {
           bucket = "recordings";
-          path = `${crypto.randomUUID()}.${ext}`;
+          path = `${folder}${crypto.randomUUID()}.${ext}`;
         } else if (kind === "voice_sample") {
           bucket = "voice";
-          path = `sample.${ext}`;
-          // only one sample: remove older ones
-          const { data: old } = await db.storage.from("voice").list();
-          const olds = (old ?? []).map((f) => f.name);
+          path = `${folder}sample.${ext}`;
+          // only one sample per person: remove older ones
+          const { data: old } = await db.storage.from("voice").list(folder.replace(/\/$/, ""));
+          const olds = (old ?? []).filter((f) => f.name.startsWith("sample.")).map((f) => folder + f.name);
           if (olds.length) await db.storage.from("voice").remove(olds);
         } else return json({ error: "Bad kind" }, 400);
         const { data, error } = await db.storage.from(bucket).createSignedUploadUrl(path);
         if (error) throw error;
+        await logActivity(me, kind === "recording" ? "upload_recording" : "upload_voice_sample");
         return json({ bucket, path: data.path, token: data.token });
       }
 
       case "voice_status": {
-        const { data } = await db.storage.from("voice").list();
+        const folder = ownerFolder(me);
+        const { data } = await db.storage.from("voice").list(folder.replace(/\/$/, ""));
         const f = (data ?? []).find((x) => x.name.startsWith("sample."));
         return json({ has_sample: !!f, updated_at: f?.updated_at ?? null });
       }
@@ -287,53 +662,77 @@ Deno.serve(async (req) => {
         const recording_path = typeof body.recording_path === "string" ? body.recording_path : null;
         if (voice === "own_recording" && !recording_path)
           return json({ error: "पहले अपनी recording upload करें" }, 400);
-        if (voice !== "own_recording" && script.length < 20)
-          return json({ error: "Script बहुत छोटी है" }, 400);
+        if (recording_path && !me.isAdmin && !recording_path.startsWith(ownerFolder(me)))
+          return json({ error: "Recording नहीं मिली" }, 400);
+        if (voice !== "own_recording" && script.length < 20) return json({ error: "Script बहुत छोटी है" }, 400);
+        if (!me.isAdmin && voice !== "own_recording" && wordCount(script) > USER_MAX_WORDS)
+          return json(
+            { error: `Reel 60 सेकंड तक का ही बन सकता है। Script ${USER_MAX_WORDS} शब्दों तक रखें (अभी ${wordCount(script)})।` },
+            400,
+          );
         if (voice === "own_clone") {
-          const { data } = await db.storage.from("voice").list();
+          const folder = ownerFolder(me);
+          const { data } = await db.storage.from("voice").list(folder.replace(/\/$/, ""));
           if (!(data ?? []).some((x) => x.name.startsWith("sample.")))
             return json({ error: "पहले अपनी आवाज़ का नमूना upload करें" }, 400);
         }
+        const jobId = crypto.randomUUID();
+        await takeQuota(me, "video", jobId);
         const row = {
+          id: jobId,
+          user_id: me.userId,
           script,
           voice,
           recording_path,
-          format: body.format === "long" ? "long" : "reel",
-          quality: Number(body.quality) === 1080 ? 1080 : 720,
+          format: me.isAdmin && body.format === "long" ? "long" : "reel",
+          quality: me.isAdmin && Number(body.quality) === 1080 ? 1080 : 720,
           ai_images: body.ai_images === true,
           subtitles: body.subtitles !== false,
           non_commercial: body.non_commercial === true,
           source_transcript_id: typeof body.source_transcript_id === "string" ? body.source_transcript_id : null,
         };
-        const { data, error } = await db.from("videos").insert(row).select("id").single();
-        if (error) throw error;
-        const err = await dispatch(data.id, "make_video.yml");
+        const { error } = await db.from("videos").insert(row);
+        if (error) {
+          await giveBackQuota(jobId);
+          throw error;
+        }
+        await logActivity(me, "video_create", {
+          id: jobId,
+          voice,
+          format: row.format,
+          quality: row.quality,
+          words: wordCount(script),
+        });
+        const err = await dispatch(jobId, "make_video.yml");
         if (err) {
-          await db.from("videos").update({ status: "error", error: err }).eq("id", data.id);
+          await db.from("videos").update({ status: "error", error: err }).eq("id", jobId);
           return json({ error: err }, 502);
         }
-        return json({ id: data.id });
+        return json({ id: jobId });
       }
 
       case "list_videos": {
-        const { data, error } = await db
+        let q = db
           .from("videos")
-          .select("id,title,format,quality,voice,status,progress,error,storage,size_bytes,duration_sec,created_at,script")
+          .select("id,title,format,quality,voice,status,progress,error,storage,size_bytes,duration_sec,created_at,script,user_id")
           .order("created_at", { ascending: false })
           .limit(100);
+        if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
+        const { data, error } = await q;
         if (error) throw error;
-        const items = (data ?? []).map(({ script, ...rest }) => ({
+        const names = me.isAdmin ? await userNames() : {};
+        const items = (data ?? []).map(({ script, user_id, ...rest }) => ({
           ...rest,
+          owner: me.isAdmin ? (user_id ? names[user_id] ?? "?" : null) : null,
           preview: script ? script.slice(0, 120) : null,
         }));
         return json({ items });
       }
 
       case "video_link": {
-        if (!id) return json({ error: "id नहीं मिला" }, 400);
-        const { data: v, error } = await db.from("videos").select("*").eq("id", id).single();
-        if (error) throw error;
+        const v = await ownedRow("videos", id, me);
         if (v.status !== "done" || !v.video_path) return json({ error: "Video उपलब्ध नहीं है" }, 400);
+        await logActivity(me, "video_download", { id, title: v.title });
         if (v.storage === "github") return json({ url: v.video_path, needs_github_login: true });
         const name = (v.title || "video").replace(/[^\p{L}\p{N} _-]/gu, "").slice(0, 60) || "video";
         const { data: s, error: e2 } = await db.storage
@@ -344,22 +743,24 @@ Deno.serve(async (req) => {
       }
 
       case "delete_video": {
-        if (!id) return json({ error: "id नहीं मिला" }, 400);
-        const { data: v } = await db.from("videos").select("storage,video_path,recording_path").eq("id", id).single();
-        if (v?.storage === "supabase" && v.video_path) await db.storage.from("videos").remove([v.video_path]);
-        if (v?.recording_path) await db.storage.from("recordings").remove([v.recording_path]);
+        const v = await ownedRow("videos", id, me, "id,title,storage,video_path,recording_path");
+        if (v.storage === "supabase" && v.video_path) await db.storage.from("videos").remove([v.video_path]);
+        if (v.recording_path) await db.storage.from("recordings").remove([v.recording_path]);
         const { error } = await db.from("videos").delete().eq("id", id);
         if (error) throw error;
+        await logActivity(me, "video_delete", { id, title: v.title });
         return json({ ok: true });
       }
 
       case "retry_video": {
-        if (!id) return json({ error: "id नहीं मिला" }, 400);
+        const row = await ownedRow("videos", id, me, "id,user_id");
+        if (row.user_id) await takeQuota(me, "video", id);
         const { error } = await db
           .from("videos")
           .update({ status: "pending", error: null, progress: null, updated_at: new Date().toISOString() })
           .eq("id", id);
         if (error) throw error;
+        await logActivity(me, "video_retry", { id });
         const err = await dispatch(id, "make_video.yml");
         if (err) {
           await db.from("videos").update({ status: "error", error: err }).eq("id", id);
@@ -372,6 +773,7 @@ Deno.serve(async (req) => {
         return json({ error: "Unknown action" }, 400);
     }
   } catch (e) {
+    if (e instanceof HttpError) return json({ error: e.message }, e.status);
     console.error(e);
     return json({ error: "Server गड़बड़ी: " + (e as Error).message }, 500);
   }

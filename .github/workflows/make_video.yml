@@ -9,7 +9,7 @@ on:
         type: string
 
 permissions:
-  contents: write   # to publish big videos as GitHub Releases
+  contents: read
 
 jobs:
   make:
@@ -42,5 +42,7 @@ jobs:
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
           FREESOUND_API_KEY: ${{ secrets.FREESOUND_API_KEY || secrets.FREESOUND_API_KEYS }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # big admin videos (over 48 MB) go to this private repo as Releases
+          MEDIA_REPO: ${{ vars.MEDIA_REPO || 'JainEnclave/video-transcriber-media' }}
+          MEDIA_TOKEN: ${{ secrets.MEDIA_TOKEN }}
         run: python make_video.py

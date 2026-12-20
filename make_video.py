@@ -30,15 +30,18 @@ import transcribe as T  # noqa: E402  (reuses Gemini helpers)
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
-VIDEO_ID = os.environ["VIDEO_ID"]
+VIDEO_ID = os.environ.get("VIDEO_ID", "")
 PIXABAY_KEY = (os.environ.get("PIXABAY_API_KEY") or "").strip()
 PEXELS_KEY = (os.environ.get("PEXELS_API_KEY") or "").strip()
 POLLINATIONS_KEY = (os.environ.get("POLLINATIONS_API_KEY") or "").strip()
 FREESOUND_KEY = (os.environ.get("FREESOUND_API_KEY") or "").strip()
-GH_TOKEN = (os.environ.get("GH_TOKEN") or "").strip()
-GH_REPO = os.environ.get("GITHUB_REPOSITORY", "")
+# Big admin videos go to a separate PRIVATE repo (this worker repo is public)
+GH_TOKEN = (os.environ.get("MEDIA_TOKEN") or "").strip()
+GH_REPO = (os.environ.get("MEDIA_REPO") or "").strip()
 
-KEEP_DAYS = 7
+KEEP_DAYS = 7            # admin's videos
+USER_KEEP_HOURS = 48     # users' transcripts and videos
+USER_MAX_SECONDS = 62    # users: reels up to 60 seconds
 SUPABASE_MAX = 48 * 1024 * 1024
 FPS = 30
 VOICES = {"ai_male": "hi-IN-MadhurNeural", "ai_female": "hi-IN-SwaraNeural"}
@@ -113,11 +116,11 @@ def storage_upload(bucket, path, src: Path, mime):
         raise RuntimeError(f"Supabase upload HTTP {r.status_code}: {r.text[:300]}")
 
 
-def storage_list(bucket):
+def storage_list(bucket, prefix=""):
     r = requests.post(
         f"{SUPABASE_URL}/storage/v1/object/list/{bucket}",
         headers=sb_headers({"Content-Type": "application/json"}),
-        data=json.dumps({"prefix": "", "limit": 1000}),
+        data=json.dumps({"prefix": prefix, "limit": 1000}),
         timeout=30,
     )
     r.raise_for_status()
@@ -143,6 +146,8 @@ def gh(method, url, **kw):
 
 
 def gh_release_upload(src: Path, title):
+    if not (GH_TOKEN and GH_REPO):
+        raise RuntimeError("Video 48 MB से बड़ा है, पर MEDIA_REPO / MEDIA_TOKEN set नहीं है")
     tag = f"vid-{VIDEO_ID[:8]}-{int(time.time())}"
     r = gh(
         "POST",
@@ -178,19 +183,26 @@ def gh_release_delete_by_url(url):
     gh("DELETE", f"https://api.github.com/repos/{GH_REPO}/git/refs/tags/{tag}")
 
 
+def sb_select(table, params):
+    r = requests.get(f"{SUPABASE_URL}/rest/v1/{table}", params=params, headers=sb_headers(), timeout=30)
+    r.raise_for_status()
+    return r.json()
+
+
+def sb_delete(table, row_id):
+    requests.delete(f"{SUPABASE_URL}/rest/v1/{table}", params={"id": f"eq.{row_id}"},
+                    headers=sb_headers(), timeout=30).raise_for_status()
+
+
 def cleanup_expired():
-    """Delete video files and recordings older than KEEP_DAYS."""
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=KEEP_DAYS)).isoformat()
+    """Admin's videos: files removed after KEEP_DAYS (row kept as 'expired').
+    Users' transcripts and videos: deleted completely after USER_KEEP_HOURS."""
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=KEEP_DAYS)).isoformat()
+    user_cutoff = (now - timedelta(hours=USER_KEEP_HOURS)).isoformat()
     try:
-        r = requests.get(
-            f"{SUPABASE_URL}/rest/v1/videos",
-            params={"select": "id,storage,video_path,recording_path", "status": "eq.done",
-                    "created_at": f"lt.{cutoff}"},
-            headers=sb_headers(),
-            timeout=30,
-        )
-        r.raise_for_status()
-        for v in r.json():
+        for v in sb_select("videos", {"select": "id,storage,video_path,recording_path", "status": "eq.done",
+                                      "user_id": "is.null", "created_at": f"lt.{cutoff}"}):
             if v["storage"] == "supabase" and v["video_path"]:
                 storage_remove("videos", [v["video_path"]])
             elif v["storage"] == "github":
@@ -199,7 +211,28 @@ def cleanup_expired():
                 storage_remove("recordings", [v["recording_path"]])
             sb_update(v["id"], status="expired", video_path=None, progress=None)
             log("expired", v["id"])
-        old = [f["name"] for f in storage_list("recordings") if (f.get("created_at") or "") < cutoff]
+
+        for v in sb_select("videos", {"select": "id,storage,video_path,recording_path",
+                                      "user_id": "not.is.null", "created_at": f"lt.{user_cutoff}"}):
+            if v["storage"] == "supabase" and v["video_path"]:
+                storage_remove("videos", [v["video_path"]])
+            if v.get("recording_path"):
+                storage_remove("recordings", [v["recording_path"]])
+            sb_delete("videos", v["id"])
+            log("user video deleted", v["id"])
+        for t in sb_select("transcripts", {"select": "id", "user_id": "not.is.null",
+                                           "created_at": f"lt.{user_cutoff}"}):
+            sb_delete("transcripts", t["id"])
+            log("user transcript deleted", t["id"])
+
+        # leftover recordings: admin's (top level) after KEEP_DAYS, users' (in folders) after 48 h
+        old = []
+        for f in storage_list("recordings"):
+            if f.get("id") is None:  # a user's folder
+                old += [f"{f['name']}/{g['name']}" for g in storage_list("recordings", f["name"])
+                        if g.get("id") and (g.get("created_at") or "") < user_cutoff]
+            elif (f.get("created_at") or "") < cutoff:
+                old.append(f["name"])
         storage_remove("recordings", old)
     except Exception as e:  # noqa: BLE001
         log("cleanup skipped:", str(e)[:300])
@@ -589,7 +622,7 @@ def ai_image(prompt, W, H, dest):
                         dest.write_bytes(r.content)
                         time.sleep(gap)
                         return "image"
-                    log(f"pollinations HTTP {r.status_code}: {r.text[:150]!r}")
+                    log(f"pollinations HTTP {r.status_code}")
                     if r.status_code in (401, 402, 403):
                         break  # key problem / no credit: try the next route
                 except Exception as e:  # noqa: BLE001
@@ -661,7 +694,7 @@ def make_music(total, work: Path, non_commercial: bool):
             if res:
                 pick = random.choice(res[:10])
                 dst = download(pick["previews"]["preview-hq-mp3"], work / "music_src.mp3")
-                log("music: freesound", pick["id"], pick["name"])
+                log("music: freesound", pick["id"])
                 return dst
         except Exception as e:  # noqa: BLE001
             log("freesound failed, using generated music:", e)
@@ -721,6 +754,7 @@ def main():
         f"ai_images={job['ai_images']} subtitles={job['subtitles']} non_commercial={job['non_commercial']}")
     sb_update(status="processing", error=None, progress="शुरू हो रहा है")
     cleanup_expired()
+    is_user = bool(job.get("user_id"))
 
     q = int(job["quality"])
     if job["format"] == "reel":
@@ -740,6 +774,8 @@ def main():
             run(["ffmpeg", "-y", "-v", "error", "-i", rec, "-vn", "-ac", "1", "-ar", "24000", "-b:a", "64k", mp3])
             to_wav(mp3, narration)
             total = media_duration(narration)
+            if is_user and total > USER_MAX_SECONDS:
+                raise RuntimeError(f"Recording {total:.0f} सेकंड की है, 60 सेकंड तक की ही चल सकती है")
             segs = transcribe_recording(mp3)
             # group segments into scenes of ~5 s (reel) / ~10 s (long)
             target = 5.0 if vertical else 10.0
@@ -765,10 +801,12 @@ def main():
                 raise RuntimeError("Script खाली है")
             sample = None
             if job["voice"] == "own_clone":
-                vs = [f["name"] for f in storage_list("voice") if f["name"].startswith("sample.")]
+                folder = job["user_id"] or ""     # users: own folder; admin: top level
+                vs = [f["name"] for f in storage_list("voice", folder) if f["name"].startswith("sample.")]
                 if not vs:
                     raise RuntimeError("आपकी आवाज़ का नमूना नहीं मिला")
-                sample_src = storage_download("voice", vs[0], work / vs[0])
+                src_path = f"{folder}/{vs[0]}" if folder else vs[0]
+                sample_src = storage_download("voice", src_path, work / vs[0])
                 sample = work / "sample.wav"
                 run(["ffmpeg", "-y", "-v", "error", "-i", sample_src, "-ac", "1", "-ar", "24000", "-t", "30", sample])
 
@@ -877,6 +915,7 @@ def main():
         progress(f"दृश्य खोजे जा रहे हैं ({len(texts)})")
         title, plans = plan_visuals(texts)
         if title and not job.get("title"):
+            T.mask(title)
             sb_update(title=title)
 
         # visuals (network bound -> parallel), then clips (cpu bound)
@@ -915,6 +954,9 @@ def main():
         progress("आख़िरी video बन रहा है")
         out = work / "final.mp4"
         crf = "23" if vertical else "26"
+        # users' reels are kept small (about 5 MB for 60 s) to save Supabase download quota
+        rate = ["-maxrate", "520k", "-bufsize", "1040k"] if is_user else []
+        abr = "96k" if is_user else "128k"
         fade = max(0.0, total - 2.5)
         run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", narration, "-stream_loop", "-1", "-i", music,
              "-filter_complex",
@@ -922,8 +964,8 @@ def main():
              "[1:a]aresample=44100,aformat=channel_layouts=stereo[n];"
              "[n][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
              "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out], timeout=5400)
+             "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, *rate, "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-b:a", abr, "-movflags", "+faststart", out], timeout=5400)
 
         size = out.stat().st_size
         log(f"final: {size / 1e6:.1f} MB, {total:.1f} s")
@@ -940,6 +982,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["cleanup"]:
+        cleanup_expired()
+        sys.exit(0)
     try:
         main()
     except Exception as e:  # noqa: BLE001

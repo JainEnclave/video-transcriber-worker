@@ -311,6 +311,20 @@ def youtube_page_info(url):
         return None, None
 
 
+def youtube_oembed_title(url):
+    """YouTube's public oEmbed endpoint usually answers even when the page is blocked."""
+    try:
+        r = requests.get(
+            "https://www.youtube.com/oembed", params={"url": url, "format": "json"}, timeout=15
+        )
+        if r.status_code == 200:
+            return (r.json().get("title") or "").strip() or None
+        log("oembed HTTP", r.status_code)
+    except Exception as e:  # noqa: BLE001
+        log("oembed failed:", str(e)[-200:])
+    return None
+
+
 def transcribe_youtube_link(url, duration, prompt):
     if not duration or duration <= CHUNK_SECONDS * 1.4:
         return gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}], "[full]")
@@ -396,6 +410,7 @@ def main():
             if not duration:
                 title2, duration = get_info(url)
                 title = title or title2
+            title = title or youtube_oembed_title(url)
         else:
             title, duration = get_info(url)
         if title:

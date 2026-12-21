@@ -330,6 +330,80 @@ def youtube_page_info(url):
         return None, None
 
 
+_YT_ID = re.compile(r"(?:v=|youtu\.be/|shorts/|live/|embed/|/v/)([A-Za-z0-9_-]{11})")
+
+# Public YouTube "player" clients. Each one is a different door into the same
+# video details; if YouTube blocks one from servers, another usually answers.
+_YT_CLIENTS = [
+    ("ANDROID", "19.44.38", {"androidSdkVersion": 34, "osName": "Android", "osVersion": "14"},
+     "com.google.android.youtube/19.44.38 (Linux; U; Android 14) gzip"),
+    ("IOS", "19.45.4", {"deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.1.0"},
+     "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)"),
+    ("MWEB", "2.20241202.07.00", {}, "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Mobile Safari/537.36"),
+    ("WEB", "2.20241202.07.00", {}, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36"),
+    ("TVHTML5_SIMPLY_EMBEDDED_PLAYER", "2.0", {}, "Mozilla/5.0"),
+]
+
+
+def _iso_seconds(iso):
+    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", iso or "")
+    if not m or not any(m.groups()):
+        return None
+    h, mi, se = (int(x or 0) for x in m.groups())
+    return h * 3600 + mi * 60 + se
+
+
+def youtube_duration(url):
+    """Video length in seconds without yt-dlp. Tries several public routes;
+    the log says which route worked (no link or title is logged)."""
+    m = _YT_ID.search(url)
+    if not m:
+        return None
+    vid = m.group(1)
+    for name, ver, extra, ua in _YT_CLIENTS:
+        try:
+            ctx = {"clientName": name, "clientVersion": ver, "hl": "en", "gl": "IN", **extra}
+            r = requests.post(
+                "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+                json={"videoId": vid, "context": {"client": ctx},
+                      "contentCheckOk": True, "racyCheckOk": True},
+                headers={"User-Agent": ua, "Content-Type": "application/json",
+                         "Origin": "https://www.youtube.com"},
+                timeout=15,
+            )
+            d = r.json() if r.ok else {}
+            secs = (d.get("videoDetails") or {}).get("lengthSeconds") or (
+                ((d.get("microformat") or {}).get("playerMicroformatRenderer") or {}).get("lengthSeconds"))
+            if secs and int(secs) > 0:
+                log(f"duration via player/{name}")
+                return int(secs)
+            log(f"player/{name}: HTTP {r.status_code}, no length")
+        except Exception as e:  # noqa: BLE001
+            log(f"player/{name} failed:", str(e)[:120])
+    pages = [f"https://www.youtube.com/watch?v={vid}&hl=en&bpctr=9999999999&has_verified=1",
+             f"https://www.youtube.com/embed/{vid}", f"https://m.youtube.com/watch?v={vid}"]
+    for i, page in enumerate(pages):
+        try:
+            r = requests.get(page, timeout=15, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": "CONSENT=YES+cb; SOCS=CAI"})
+            h = r.text
+            m2 = re.search(r'"lengthSeconds":"?(\d+)', h) or re.search(r'"approxDurationMs":"(\d+)"', h)
+            if m2:
+                v = int(m2.group(1))
+                log(f"duration via page{i}")
+                return v // 1000 if "approxDurationMs" in m2.group(0) else v
+            m3 = re.search(r'itemprop="duration" content="([^"]+)"', h)
+            if m3 and _iso_seconds(m3.group(1)):
+                log(f"duration via page{i} meta")
+                return _iso_seconds(m3.group(1))
+            log(f"page{i}: HTTP {r.status_code}, no length")
+        except Exception as e:  # noqa: BLE001
+            log(f"page{i} failed:", str(e)[:120])
+    return None
+
+
 def youtube_oembed_title(url):
     """YouTube's public oEmbed endpoint usually answers even when the page is blocked."""
     try:
@@ -427,6 +501,8 @@ def main():
     try:
         if platform == "youtube":
             title, duration = youtube_page_info(url)
+            if not duration:
+                duration = youtube_duration(url)
             if not duration:
                 title2, duration = get_info(url)
                 title = title or title2

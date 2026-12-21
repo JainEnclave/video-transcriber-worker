@@ -331,26 +331,123 @@ def cut_scenes(words, total, target):
 
 
 def plan_visuals(texts):
-    """Ask Gemini for stock-search words and an AI image prompt for every scene."""
+    """Ask Gemini, with the WHOLE script in view, for the topic, stock-search words
+    and an AI image prompt for every scene."""
+    whole = " ".join(texts)
     numbered = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(texts))
     prompt = (
-        "You plan visuals for a Hindi social media video. For each numbered scene below give:\n"
-        '- "q": 3 short English stock-footage search queries (1-3 concrete visual words each, '
-        "most specific first)\n"
-        '- "img": one English prompt for a photorealistic AI image that fits the scene '
-        "(no text, no logos, no real famous people, culturally Indian where it fits).\n"
-        'Also give "title": a catchy Hindi title for the whole video (max 60 characters).\n'
-        f'Return only JSON: {{"title": "...", "scenes": [{{"q": [...], "img": "..."}}]}} with exactly '
-        f"{len(texts)} scene items in the same order.\n\nScenes:\n{numbered}"
+        "You plan visuals for a Hindi social media video. First read the WHOLE script to understand "
+        "its topic, setting and message. Then, for each numbered scene, think about what that line "
+        "means in the context of the whole script (not on its own) and give:\n"
+        '- "q": 3 English stock-footage search queries, 1-3 concrete, filmable words each, most '
+        "specific first. Name the actual subject and setting of the topic (for example "
+        '"indian temple aarti", "turmeric powder", "farmer wheat field"), never vague words like '
+        '"energy", "success", "life", "concept".\n'
+        '- "img": one English prompt for a photorealistic AI image that shows exactly this scene in '
+        "the context of the topic (Indian people, places and culture where it fits; no text, no logos, "
+        "no real famous people).\n"
+        'Also give "topic": the topic of the whole video in one short English line, and '
+        '"title": a catchy Hindi title for the whole video (max 60 characters).\n'
+        f'Return only JSON: {{"topic": "...", "title": "...", "scenes": [{{"q": [...], "img": "..."}}]}} '
+        f"with exactly {len(texts)} scene items in the same order.\n\n"
+        f"WHOLE SCRIPT:\n{whole}\n\nSCENES:\n{numbered}"
     )
     data = parse_json(T.gemini_generate([{"text": prompt}], "[plan]"))
     scenes = data.get("scenes") or []
+    topic = str(data.get("topic") or "").strip()[:200]
     out = []
     for i in range(len(texts)):
-        s = scenes[i] if i < len(scenes) and isinstance(scenes[i], dict) else {}
-        q = [x for x in (s.get("q") or []) if isinstance(x, str) and x.strip()] or ["nature", "sky"]
-        out.append({"q": q[:3], "img": s.get("img") or q[0]})
+        sc = scenes[i] if i < len(scenes) and isinstance(scenes[i], dict) else {}
+        q = [x for x in (sc.get("q") or []) if isinstance(x, str) and x.strip()] or ["nature", "sky"]
+        img = sc.get("img") or q[0]
+        if topic and topic.lower() not in img.lower():
+            img = f"{img} (topic: {topic})"
+        out.append({"q": q[:3], "img": img, "topic": topic})
     return (data.get("title") or "").strip()[:80], out
+
+
+def stock_candidates(plan, vertical):
+    """Up to 7 stock items for one scene, in Pixabay's own best-match order, with their tags."""
+    cands, seen = [], set()
+    for q in plan["q"][:2]:
+        for h in pixabay_videos(q, vertical)[:4]:
+            cid = f"pv{h['id']}"
+            if cid not in seen:
+                seen.add(cid)
+                cands.append({"id": cid, "kind": "video", "tags": h.get("tags", ""), "hit": h})
+    for h in pixabay_images(plan["q"][0], vertical)[:3]:
+        cid = f"pi{h['id']}"
+        if cid not in seen:
+            seen.add(cid)
+            cands.append({"id": cid, "kind": "image", "tags": h.get("tags", ""), "hit": h})
+    return cands[:7]
+
+
+GOOD_MATCH = 6  # 0-10: below this a scene gets an AI image instead of stock
+
+
+def choose_stock(texts, plans, vertical):
+    """Gemini looks at each scene's stock candidates (their tags) and picks the one that
+    really fits, or none. Returns one entry per scene: a candidate dict or None."""
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        all_c = list(ex.map(lambda p: stock_candidates(p, vertical), plans))
+    if not any(all_c):
+        return [None] * len(texts)
+    topic = plans[0].get("topic", "") if plans else ""
+    lines = []
+    for i, (t, cs) in enumerate(zip(texts, all_c)):
+        lines.append(f"Scene {i + 1}: {t}")
+        for c in cs:
+            lines.append(f"  {c['id']} [{c['kind']}] tags: {c['tags']}")
+        if not cs:
+            lines.append("  (no candidates)")
+    prompt = (
+        f"A Hindi video about: {topic or 'see the scenes'}.\n"
+        "For every scene below choose the ONE stock item whose tags best show what the scene is "
+        "saying, in the context of the video's topic. Score the match 0-10 (10 = shows exactly this; "
+        "5 = only loosely related; 0 = unrelated). Never use the same id twice. If nothing fits, "
+        'use id "none".\n'
+        'Return only JSON: {"picks": [{"scene": 1, "id": "...", "score": 0}]} with one item per scene.\n\n'
+        + "\n".join(lines)
+    )
+    picks = [None] * len(texts)
+    try:
+        data = parse_json(T.gemini_generate([{"text": prompt}], "[pick]"))
+        used = set()
+        for p in data.get("picks") or []:
+            try:
+                i = int(p.get("scene")) - 1
+                score = float(p.get("score") or 0)
+            except (TypeError, ValueError):
+                continue
+            cid = p.get("id")
+            if not (0 <= i < len(texts)) or cid in used or score < GOOD_MATCH:
+                continue
+            c = next((c for c in all_c[i] if c["id"] == cid), None)
+            if c:
+                picks[i] = c
+                used.add(cid)
+    except Exception as e:  # noqa: BLE001
+        log("stock pick failed:", str(e)[:200])
+    _used.update(p["id"] for p in picks if p)
+    log(f"stock matches: {sum(1 for p in picks if p)}/{len(texts)} (others get AI images)")
+    return picks
+
+
+def download_candidate(c, quality, base):
+    h = c["hit"]
+    if c["kind"] == "video":
+        want = "large" if quality >= 1080 else "medium"
+        v = h["videos"].get(want) or h["videos"].get("medium") or h["videos"].get("small")
+        if not v or not v.get("url"):
+            return None
+        dest = base.with_suffix(".mp4")
+        download(v["url"], dest)
+    else:
+        dest = base.with_suffix(".jpg")
+        download(h.get("largeImageURL") or h["webformatURL"], dest)
+    _used.add(c["id"])
+    return c["kind"], dest
 
 
 # ------------------------------------------------------------- narration --
@@ -520,11 +617,7 @@ def pixabay_videos(q, vertical):
         r = requests.get("https://pixabay.com/api/videos/", params={
             "key": PIXABAY_KEY, "q": q[:100], "safesearch": "true", "per_page": 20}, timeout=30)
         _cache[key] = r.json().get("hits", []) if r.ok else []
-    hits = _cache[key]
-    if vertical:
-        hits = sorted(hits, key=lambda h: -int(h["videos"].get("medium", {}).get("height", 0)
-                                              > h["videos"].get("medium", {}).get("width", 1)))
-    return hits
+    return _cache[key]  # Pixabay's own best-match order (the picture is cropped to fit)
 
 
 def pixabay_images(q, vertical):
@@ -631,11 +724,19 @@ def ai_image(prompt, W, H, dest):
     return None
 
 
-def get_visual(i, plan, job, W, H, work):
+def get_visual(i, plan, job, W, H, work, pick=None):
     vertical = H > W
     base = work / f"m{i:04d}"
     use_ai_first = job["ai_images"] and i % 3 == 1
-    order = ["ai", "video", "image"] if use_ai_first else ["video", "image", "ai"]
+    if pick and not use_ai_first:
+        try:
+            got = download_candidate(pick, job["quality"], base)
+            if got:
+                return got
+        except Exception as e:  # noqa: BLE001
+            log(f"scene {i} pick download failed: {e}")
+    # no good stock match: AI image made for this exact scene, stock only as a last resort
+    order = ["ai", "video", "image"]
     for kind in order:
         try:
             if kind == "video":
@@ -919,8 +1020,11 @@ def main():
             sb_update(title=title)
 
         # visuals (network bound -> parallel), then clips (cpu bound)
+        picks = choose_stock(texts, plans, H > W)
+        progress("दृश्य बनाए जा रहे हैं")
         with ThreadPoolExecutor(max_workers=6) as ex:
-            visuals = list(ex.map(lambda i: get_visual(i, plans[i], job, W, H, work), range(len(texts))))
+            visuals = list(ex.map(lambda i: get_visual(i, plans[i], job, W, H, work, picks[i]),
+                                  range(len(texts))))
         kinds = [k for k, _ in visuals]
         log("visuals:", {k: kinds.count(k) for k in set(kinds)})
 

@@ -87,10 +87,10 @@ def sb_update(row_id=None, **fields):
     r.raise_for_status()
 
 
-def progress(text):
+def progress(text, pct=None):
     log("PROGRESS:", text)
     try:
-        sb_update(progress=text)
+        sb_update(progress=text, **({"progress_pct": int(pct)} if pct is not None else {}))
     except Exception as e:  # noqa: BLE001
         log("progress update failed:", e)
 
@@ -869,7 +869,8 @@ def main():
     job = sb_get("videos", VIDEO_ID)
     log(f"Video {VIDEO_ID}: format={job['format']} quality={job['quality']} voice={job['voice']} "
         f"ai_images={job['ai_images']} subtitles={job['subtitles']} non_commercial={job['non_commercial']}")
-    sb_update(status="processing", error=None, progress="Starting")
+    _owner["user_id"] = job.get("user_id")
+    sb_update(status="processing", error=None, progress="Starting", progress_pct=2)
     cleanup_expired()
     is_user = bool(job.get("user_id"))
 
@@ -941,10 +942,11 @@ def main():
                 trim_silence(raw, w)
                 done_n[0] += 1
                 if done_n[0] % 5 == 0:
-                    progress(f"Making the voice ({done_n[0]}/{len(sentences)})")
+                    progress(f"Making the voice ({done_n[0]}/{len(sentences)})",
+                             5 + 30 * done_n[0] / max(1, len(sentences)))
                 return w, words
 
-            progress(f"Making the voice (0/{len(sentences)})")
+            progress(f"Making the voice (0/{len(sentences)})", 5)
             workers = 1 if sample is not None else 4
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 spoken = list(ex.map(speak, range(len(sentences))))
@@ -1029,7 +1031,7 @@ def main():
             scene_durs = [b2 - a2 for a2, b2 in zip(starts, starts[1:] + [total])]
 
         log(f"{len(texts)} scenes, {total:.1f} s")
-        progress(f"Finding visuals ({len(texts)} scenes)")
+        progress(f"Finding visuals ({len(texts)} scenes)", 38)
         title, plans = plan_visuals(texts)
         if title and not job.get("title"):
             T.mask(title)
@@ -1037,14 +1039,14 @@ def main():
 
         # visuals (network bound -> parallel), then clips (cpu bound)
         picks = choose_stock(texts, plans, H > W)
-        progress("Preparing visuals")
+        progress("Preparing visuals", 48)
         with ThreadPoolExecutor(max_workers=6) as ex:
             visuals = list(ex.map(lambda i: get_visual(i, plans[i], job, W, H, work, picks[i]),
                                   range(len(texts))))
         kinds = [k for k, _ in visuals]
         log("visuals:", {k: kinds.count(k) for k in set(kinds)})
 
-        progress("Joining the video")
+        progress("Joining the video", 58)
         clips = [work / f"c{i:04d}.mp4" for i in range(len(texts))]
         done = [0]
 
@@ -1057,7 +1059,7 @@ def main():
                 render_clip("color", None, scene_durs[i], W, H, clips[i])
             done[0] += 1
             if done[0] % 10 == 0:
-                progress(f"Joining the video ({done[0]}/{len(clips)})")
+                progress(f"Joining the video ({done[0]}/{len(clips)})", 58 + 30 * done[0] / max(1, len(clips)))
 
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
             list(ex.map(mk, range(len(clips))))
@@ -1071,7 +1073,7 @@ def main():
             write_ass(captions, W, H, subs)
             vf = f"ass={subs}"
 
-        progress("Making the final video")
+        progress("Making the final video", 90)
         out = work / "final.mp4"
         crf = "23" if vertical else "26"
         # users' reels are kept small (about 5 MB for 60 s) to save Supabase download quota
@@ -1089,16 +1091,29 @@ def main():
 
         size = out.stat().st_size
         log(f"final: {size / 1e6:.1f} MB, {total:.1f} s")
-        progress("Saving the video")
+        progress("Saving the video", 96)
         if size <= SUPABASE_MAX:
             path = f"{VIDEO_ID}.mp4"
             storage_upload("videos", path, out, "video/mp4")
             storage, video_path = "supabase", path
         else:
             storage, video_path = "github", gh_release_upload(out, title or job.get("title"))
-        sb_update(status="done", progress=None, storage=storage, video_path=video_path,
+        sb_update(status="done", progress=None, progress_pct=100, storage=storage, video_path=video_path,
                   size_bytes=size, duration_sec=round(total, 1))
         log("DONE", storage)
+        _notify("Video ready", (title or job.get("title") or "Your video is ready.")[:120])
+
+
+_owner = {"user_id": None}
+
+
+def _notify(title, body):
+    try:
+        from notify import notify
+
+        notify(_owner["user_id"], title, body)
+    except Exception as e:  # noqa: BLE001
+        log("notify skipped:", type(e).__name__)
 
 
 if __name__ == "__main__":
@@ -1114,4 +1129,5 @@ if __name__ == "__main__":
             sb_update(status="error", progress=None, error="Error: " + msg[-400:])
         except Exception:  # noqa: BLE001
             pass
+        _notify("Video failed", "Open the app to see the reason and retry.")
         sys.exit(1)

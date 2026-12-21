@@ -563,11 +563,22 @@ def main():
         text = clean(text)
         sb_update(status="done", transcript=text, error=None)
         log("DONE")
+        _notify(job, "Transcript ready", title or "Your Hindi transcript is ready.")
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         log("FAILED:", msg)
         sb_update(status="error", error=friendly_error(msg, platform))
+        _notify(job, "Transcript failed", friendly_error(msg, platform)[:120])
         sys.exit(1)
+
+
+def _notify(job, title, body):
+    try:
+        from notify import notify
+
+        notify(job.get("user_id"), title, body)
+    except Exception as e:  # noqa: BLE001
+        log("notify skipped:", type(e).__name__)
 
 
 if __name__ == "__main__":

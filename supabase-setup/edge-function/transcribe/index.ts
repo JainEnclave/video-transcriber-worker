@@ -397,6 +397,78 @@ function ownerFolder(me: Me) {
   return me.isAdmin ? "" : `${me.userId}/`;
 }
 
+// ------------------------------------------------------------ push --
+// Keys for phone notifications (Web Push / VAPID): made once, kept in app_state
+// (locked to the server key). The worker sends the notifications with them.
+function b64url(bytes: Uint8Array) {
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function fromB64url(s: string) {
+  const b = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
+  return Uint8Array.from(b, (c) => c.charCodeAt(0));
+}
+
+async function vapidPublicKey(): Promise<string> {
+  const { data } = await db.from("app_state").select("value").eq("key", "vapid_public").maybeSingle();
+  if (data?.value) return data.value;
+  const kp = (await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, [
+    "sign",
+    "verify",
+  ])) as CryptoKeyPair;
+  const jwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
+  const pub = new Uint8Array(65);
+  pub[0] = 4;
+  pub.set(fromB64url(jwk.x!), 1);
+  pub.set(fromB64url(jwk.y!), 33);
+  const now = new Date().toISOString();
+  // first writer wins (two requests at once must not make two different keys)
+  await db.from("app_state").upsert(
+    [
+      { key: "vapid_private", value: jwk.d!, updated_at: now },
+      { key: "vapid_public", value: b64url(pub), updated_at: now },
+    ],
+    { onConflict: "key", ignoreDuplicates: true },
+  );
+  const { data: again } = await db.from("app_state").select("value").eq("key", "vapid_public").single();
+  if (!again?.value) throw new Error("Could not create notification keys");
+  return again.value;
+}
+
+async function githubRunsThisMonth() {
+  const token = Deno.env.get("GITHUB_TOKEN");
+  const repo = Deno.env.get("GITHUB_REPO");
+  if (!token || !repo) return null;
+  const start = new Date();
+  start.setUTCDate(1);
+  const since = start.toISOString().slice(0, 10);
+  let runs = 0;
+  let seconds = 0;
+  for (let page = 1; page <= 5; page++) {
+    const r = await fetch(
+      `https://api.github.com/repos/${repo}/actions/runs?created=%3E%3D${since}&per_page=100&page=${page}`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "video-transcriber",
+        },
+      },
+    );
+    if (!r.ok) return null;
+    const d = await r.json();
+    for (const run of d.workflow_runs ?? []) {
+      runs++;
+      const a = new Date(run.run_started_at ?? run.created_at).getTime();
+      const b = new Date(run.updated_at).getTime();
+      if (b > a) seconds += (b - a) / 1000;
+    }
+    if ((d.workflow_runs ?? []).length < 100) break;
+  }
+  return { runs, minutes: Math.round(seconds / 60) };
+}
+
 // ------------------------------------------------------------ admin --
 async function newUniquePin(): Promise<string> {
   const appPin = Deno.env.get("APP_PIN") ?? "";
@@ -510,6 +582,34 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
         for (const r of us ?? []) used[r.credit_id] = (used[r.credit_id] ?? 0) + 1;
       }
       return json({ credits: (data ?? []).map((c) => ({ ...c, used: used[c.id] ?? 0 })) });
+    }
+
+    case "admin_usage": {
+      const { data: usage, error } = await db.rpc("admin_usage");
+      if (error) throw error;
+      const monthStart = new Date();
+      monthStart.setUTCDate(1);
+      monthStart.setUTCHours(0, 0, 0, 0);
+      // files served by the app this month (each "download" link counted as one full download)
+      const { data: served } = await db
+        .from("activity")
+        .select("action,detail")
+        .in("action", ["video_download", "download_file"])
+        .gte("created_at", monthStart.toISOString());
+      let servedBytes = 0;
+      for (const a of served ?? []) servedBytes += Number((a.detail as { size?: number })?.size ?? 0);
+      const today = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+      const { count: activeUsers } = await db
+        .from("app_users")
+        .select("id", { count: "exact", head: true })
+        .gte("last_seen_at", today);
+      return json({
+        ...usage,
+        served_bytes: servedBytes,
+        served_count: (served ?? []).length,
+        github: await githubRunsThisMonth(),
+        active_users_24h: activeUsers ?? 0,
+      });
     }
 
     case "admin_activity": {
@@ -762,7 +862,9 @@ Deno.serve(async (req) => {
       case "list_videos": {
         let q = db
           .from("videos")
-          .select("id,title,format,quality,voice,status,progress,error,storage,size_bytes,duration_sec,created_at,script,user_id")
+          .select(
+            "id,title,format,quality,voice,status,progress,progress_pct,error,storage,size_bytes,duration_sec,created_at,script,user_id",
+          )
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
@@ -780,7 +882,7 @@ Deno.serve(async (req) => {
       case "video_link": {
         const v = await ownedRow("videos", id, me);
         if (v.status !== "done" || !v.video_path) return json({ error: "Video is not available" }, 400);
-        await logActivity(me, "video_download", { id, title: v.title });
+        await logActivity(me, "video_download", { id, title: v.title, size: v.size_bytes ?? 0 });
         if (v.storage === "github") return json({ url: v.video_path, needs_github_login: true });
         const name = (v.title || "video").replace(/[^\p{L}\p{N} _-]/gu, "").slice(0, 60) || "video";
         const { data: s, error: e2 } = await db.storage
@@ -814,6 +916,29 @@ Deno.serve(async (req) => {
           await db.from("videos").update({ status: "error", error: err }).eq("id", id);
           return json({ error: err }, 502);
         }
+        return json({ ok: true });
+      }
+
+      // ---------------- phone notifications ----------------
+      case "push_key":
+        return json({ key: await vapidPublicKey() });
+
+      case "push_subscribe": {
+        const sub = body.subscription as { endpoint?: string; keys?: { p256dh?: string; auth?: string } };
+        if (!sub?.endpoint || !sub.keys?.p256dh || !sub.keys?.auth || !/^https:\/\//.test(sub.endpoint))
+          return json({ error: "Bad subscription" }, 400);
+        const { error } = await db.from("push_subs").upsert(
+          { user_id: me.userId, endpoint: sub.endpoint, p256dh: sub.keys.p256dh, auth: sub.keys.auth },
+          { onConflict: "endpoint" },
+        );
+        if (error) throw error;
+        await logActivity(me, "push_on");
+        return json({ ok: true });
+      }
+
+      case "push_unsubscribe": {
+        const endpoint = String(body.endpoint ?? "");
+        if (endpoint) await db.from("push_subs").delete().eq("endpoint", endpoint);
         return json({ ok: true });
       }
 
@@ -852,7 +977,9 @@ Deno.serve(async (req) => {
       case "list_downloads": {
         let q = db
           .from("downloads")
-          .select("id,url,platform,kind,status,progress,error,title,storage,size_bytes,duration_sec,created_at,user_id")
+          .select(
+            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,created_at,user_id",
+          )
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
@@ -869,7 +996,7 @@ Deno.serve(async (req) => {
       case "download_link": {
         const d = await ownedRow("downloads", id, me);
         if (d.status !== "done" || !d.file_path) return json({ error: "File is not available" }, 400);
-        await logActivity(me, "download_file", { id, title: d.title });
+        await logActivity(me, "download_file", { id, title: d.title, size: d.size_bytes ?? 0 });
         if (d.storage === "github") return json({ url: d.file_path, needs_github_login: true });
         const ext = d.file_path.split(".").pop() || (d.kind === "audio" ? "mp3" : "mp4");
         const name = (d.title || "download").replace(/[^\p{L}\p{N} _-]/gu, "").slice(0, 60) || "download";

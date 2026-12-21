@@ -44,10 +44,10 @@ def update(**fields):
                    data=json.dumps(fields), timeout=30).raise_for_status()
 
 
-def progress(text):
+def progress(text, pct=None):
     log("PROGRESS:", text)
     try:
-        update(progress=text)
+        update(progress=text, **({"progress_pct": int(pct)} if pct is not None else {}))
     except Exception:  # noqa: BLE001
         pass
 
@@ -97,7 +97,8 @@ def main():
     is_user = bool(job.get("user_id"))
     T.mask(url)
     log(f"Download {DOWNLOAD_ID}: {platform} {kind} user={is_user}")
-    update(status="processing", error=None, progress="Starting download")
+    _owner["user_id"] = job.get("user_id")
+    update(status="processing", error=None, progress="Starting download", progress_pct=5)
     M.cleanup_expired()
 
     with tempfile.TemporaryDirectory() as td:
@@ -105,7 +106,8 @@ def main():
         heights = [720, 480, 360] if is_user else [1080]
         src, info = None, {}
         for h in heights:
-            progress("Downloading" if h == heights[0] else f"File is large, trying again at {h}p")
+            progress("Downloading" if h == heights[0] else f"File is large, trying again at {h}p",
+                     20 if h == heights[0] else 50)
             src, info = fetch(url, kind, h, work, 128 if is_user else 192)
             size = src.stat().st_size
             log(f"got {kind} {h}p: {size / 1e6:.1f} MB")
@@ -122,7 +124,7 @@ def main():
         ext = src.suffix.lstrip(".")
         mime = "audio/mpeg" if ext == "mp3" else "video/mp4"
 
-        progress("Saving")
+        progress("Saving", 85)
         if size <= MAX_SUPABASE:
             path = f"{job.get('user_id') or 'admin'}/{DOWNLOAD_ID}.{ext}"
             M.storage_upload("downloads", path, src, mime)
@@ -131,9 +133,22 @@ def main():
             storage = "github"
             file_path = M.gh_release_upload(src, title, name=f"download.{ext}", mime=mime,
                                             job_id=DOWNLOAD_ID, prefix="dl")
-        update(status="done", progress=None, storage=storage, file_path=file_path, size_bytes=size,
+        update(status="done", progress=None, progress_pct=100, storage=storage, file_path=file_path, size_bytes=size,
                duration_sec=round(float(dur), 1) if dur else None, title=(title or "")[:300] or None)
         log(f"DONE {storage} {size / 1e6:.1f} MB")
+        _notify("Download ready", (title or "Your file is ready.")[:120])
+
+
+_owner = {"user_id": None}
+
+
+def _notify(title, body):
+    try:
+        from notify import notify
+
+        notify(_owner["user_id"], title, body)
+    except Exception as e:  # noqa: BLE001
+        log("notify skipped:", type(e).__name__)
 
 
 if __name__ == "__main__":
@@ -150,4 +165,5 @@ if __name__ == "__main__":
             update(status="error", progress=None, error=friendly(msg, job_platform))
         except Exception as e2:  # noqa: BLE001
             log("could not save error:", e2)
+        _notify("Download failed", "Open the app to see the reason and retry.")
         sys.exit(1)

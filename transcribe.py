@@ -225,15 +225,29 @@ def _extract_text(data):
     return text
 
 
-def gemini_generate(parts, label=""):
-    """Call generateContent. Busy/overloaded model -> quickly try the next one."""
+# Quick text-only jobs (planning visuals): light, fast models first
+FAST_TEXT_MODELS = [
+    m
+    for m in [
+        (os.environ.get("GEMINI_MODEL") or "").strip(),
+        "gemini-flash-lite-latest",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+        "gemini-2.5-flash",
+    ]
+    if m
+]
+
+
+def gemini_generate(parts, label="", models=None, timeout=600):
+    """Call generateContent. Busy/overloaded/slow model -> quickly try the next one."""
     last_err = None
     for round_no in range(3):  # whole model list, up to 3 rounds
         if round_no:
             wait = 20 * round_no
             log(f"{label} all models busy, waiting {wait}s")
             time.sleep(wait)
-        for model in MODEL_CANDIDATES:
+        for model in models or MODEL_CANDIDATES:
             idx = _speed_idx.get(model, 0)
             while idx < len(SPEED_CONFIGS):
                 cfg = {"temperature": 0.2, "maxOutputTokens": 32768, **SPEED_CONFIGS[idx]}
@@ -244,8 +258,12 @@ def gemini_generate(parts, label=""):
                         f"{GEMINI_BASE}/v1beta/models/{model}:generateContent",
                         headers={**_gemini_headers(), "Content-Type": "application/json"},
                         data=json.dumps(body),
-                        timeout=600,
+                        timeout=timeout,
                     )
+                except requests.Timeout:
+                    last_err = f"{model}: no reply in {timeout}s"
+                    log(label, last_err, "-> next model")
+                    break
                 except requests.RequestException as e:
                     last_err = f"{model}: {e}"
                     log(label, last_err)

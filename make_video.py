@@ -381,7 +381,7 @@ def plan_visuals(texts):
         f"with exactly {len(texts)} scene items in the same order.\n\n"
         f"WHOLE SCRIPT:\n{whole}\n\nSCENES:\n{numbered}"
     )
-    data = parse_json(T.gemini_generate([{"text": prompt}], "[plan]"))
+    data = parse_json(T.gemini_generate([{"text": prompt}], "[plan]", models=T.FAST_TEXT_MODELS, timeout=45))
     scenes = data.get("scenes") or []
     topic = str(data.get("topic") or "").strip()[:200]
     out = []
@@ -412,53 +412,40 @@ def stock_candidates(plan, vertical):
     return cands[:7]
 
 
-GOOD_MATCH = 6  # 0-10: below this a scene gets an AI image instead of stock
+_STOP = {"a", "an", "the", "of", "and", "in", "on", "with", "for", "to", "at", "by", "from", "indian", "india"}
+
+
+def _words(text):
+    return {w for w in re.findall(r"[a-z]+", (text or "").lower()) if len(w) > 2 and w not in _STOP}
 
 
 def choose_stock(texts, plans, vertical):
-    """Gemini looks at each scene's stock candidates (their tags) and picks the one that
-    really fits, or none. Returns one entry per scene: a candidate dict or None."""
+    """Pick, for every scene, the stock item whose tags share the most words with that scene's
+    own search words (Pixabay's best-match order breaks ties). No good overlap -> None, and the
+    scene gets an AI image made for it. Instant: no extra Gemini call."""
     with ThreadPoolExecutor(max_workers=4) as ex:
         all_c = list(ex.map(lambda p: stock_candidates(p, vertical), plans))
-    if not any(all_c):
-        return [None] * len(texts)
-    topic = plans[0].get("topic", "") if plans else ""
-    lines = []
-    for i, (t, cs) in enumerate(zip(texts, all_c)):
-        lines.append(f"Scene {i + 1}: {t}")
-        for c in cs:
-            lines.append(f"  {c['id']} [{c['kind']}] tags: {c['tags']}")
-        if not cs:
-            lines.append("  (no candidates)")
-    prompt = (
-        f"A Hindi video about: {topic or 'see the scenes'}.\n"
-        "For every scene below choose the ONE stock item whose tags best show what the scene is "
-        "saying, in the context of the video's topic. Score the match 0-10 (10 = shows exactly this; "
-        "5 = only loosely related; 0 = unrelated). Never use the same id twice. If nothing fits, "
-        'use id "none".\n'
-        'Return only JSON: {"picks": [{"scene": 1, "id": "...", "score": 0}]} with one item per scene.\n\n'
-        + "\n".join(lines)
-    )
-    picks = [None] * len(texts)
-    try:
-        data = parse_json(T.gemini_generate([{"text": prompt}], "[pick]"))
-        used = set()
-        for p in data.get("picks") or []:
-            try:
-                i = int(p.get("scene")) - 1
-                score = float(p.get("score") or 0)
-            except (TypeError, ValueError):
+    picks, used = [], set()
+    for plan, cands in zip(plans, all_c):
+        main = _words(plan["q"][0]) if plan["q"] else set()
+        allq = set().union(*(_words(q) for q in plan["q"])) if plan["q"] else set()
+        best, best_score = None, 0.0
+        for rank, c in enumerate(cands):
+            if c["id"] in used:
                 continue
-            cid = p.get("id")
-            if not (0 <= i < len(texts)) or cid in used or score < GOOD_MATCH:
-                continue
-            c = next((c for c in all_c[i] if c["id"] == cid), None)
-            if c:
-                picks[i] = c
-                used.add(cid)
-    except Exception as e:  # noqa: BLE001
-        log("stock pick failed:", str(e)[:200])
-    _used.update(p["id"] for p in picks if p)
+            tags = _words(c["tags"])
+            score = 2 * len(main & tags) + len(allq & tags) - 0.1 * rank
+            if c["kind"] == "video":
+                score += 0.3
+            if score > best_score:
+                best, best_score = c, score
+        # needs at least one word of the most specific query in the tags
+        if best and main & _words(best["tags"]):
+            picks.append(best)
+            used.add(best["id"])
+        else:
+            picks.append(None)
+    _used.update(used)
     log(f"stock matches: {sum(1 for p in picks if p)}/{len(texts)} (others get AI images)")
     return picks
 

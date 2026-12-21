@@ -1,7 +1,7 @@
 name: Cleanup
 
-# Deletes users' transcripts and videos after 48 hours and the admin's
-# video files after 7 days, even when nobody opens the app.
+# Deletes users' transcripts and videos after 24 hours and the admin's
+# video files after 3 days, even when nobody opens the app.
 on:
   schedule:
     - cron: "17 */3 * * *"   # every 3 hours

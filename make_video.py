@@ -6,7 +6,7 @@ Reads one row of the Supabase `videos` table (VIDEO_ID), makes the narration
 and soft background music, and stores the MP4:
   - up to 48 MB  -> Supabase Storage bucket "videos" (download from the app)
   - bigger       -> a GitHub Release in this private repo
-Files older than 7 days are removed automatically at the start of each run.
+Admin video files older than 3 days (users: 24 hours) are removed automatically at the start of each run.
 """
 
 import asyncio
@@ -39,8 +39,8 @@ FREESOUND_KEY = (os.environ.get("FREESOUND_API_KEY") or "").strip()
 GH_TOKEN = (os.environ.get("MEDIA_TOKEN") or "").strip()
 GH_REPO = (os.environ.get("MEDIA_REPO") or "").strip()
 
-KEEP_DAYS = 7            # admin's videos
-USER_KEEP_HOURS = 48     # users' transcripts and videos
+KEEP_DAYS = 3            # admin's videos
+USER_KEEP_HOURS = 24     # users' transcripts and videos
 USER_MAX_SECONDS = 62    # users: reels up to 60 seconds
 SUPABASE_MAX = 48 * 1024 * 1024
 FPS = 30
@@ -225,7 +225,7 @@ def cleanup_expired():
             sb_delete("transcripts", t["id"])
             log("user transcript deleted", t["id"])
 
-        # leftover recordings: admin's (top level) after KEEP_DAYS, users' (in folders) after 48 h
+        # leftover recordings: admin's (top level) after KEEP_DAYS, users' (in folders) after 24 h
         old = []
         for f in storage_list("recordings"):
             if f.get("id") is None:  # a user's folder

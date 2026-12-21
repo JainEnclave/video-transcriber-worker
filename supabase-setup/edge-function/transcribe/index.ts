@@ -12,13 +12,13 @@
 //
 // Users: each user logs in with their own PIN (made by the admin). Users get a
 // daily quota (FREE_T transcripts + FREE_V reels, reset at midnight India time),
-// then any extra credits the admin added. Users' items are deleted after 48 hours.
+// then any extra credits the admin added. Users' items are deleted after 24 hours.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const FREE_T = 3; // free transcripts per user per day
 const FREE_V = 1; // free reels per user per day
-const USER_KEEP_HOURS = 48;
+const USER_KEEP_HOURS = 24;
 const USER_MAX_WORDS = 150; // about 60 seconds of narration
 const MAX_FAILS = 5; // wrong PINs allowed per 15 minutes from one network
 
@@ -296,7 +296,7 @@ async function giveBackQuota(jobId: string) {
 }
 
 // ------------------------------------------------------------ cleanup --
-// Users' transcripts and videos are deleted 48 hours after they were made.
+// Users' transcripts and videos are deleted 24 hours after they were made.
 async function cleanupIfDue() {
   const { data: st } = await db.from("app_state").select("value").eq("key", "cleanup").maybeSingle();
   if (st && Date.now() - Number(st.value) < 15 * 60 * 1000) return;

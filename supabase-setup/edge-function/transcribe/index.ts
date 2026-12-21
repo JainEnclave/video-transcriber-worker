@@ -117,7 +117,11 @@ async function dispatch(jobId: string, workflow = "transcribe.yml"): Promise<str
 
 const GEMINI_MODELS = ["gemini-flash-latest", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash"];
 
-async function geminiText(prompt: string, models = GEMINI_MODELS): Promise<string> {
+async function geminiText(
+  prompt: string,
+  models = GEMINI_MODELS,
+  extraParts: Record<string, unknown>[] = [],
+): Promise<string> {
   const key = Deno.env.get("GEMINI_API_KEY");
   if (!key) throw new Error("GEMINI_API_KEY secret not found in Supabase");
   let last = "";
@@ -128,8 +132,8 @@ async function geminiText(prompt: string, models = GEMINI_MODELS): Promise<strin
         method: "POST",
         headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
         body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.8, maxOutputTokens: 16384 },
+          contents: [{ role: "user", parts: [...extraParts, { text: prompt }] }],
+          generationConfig: { temperature: extraParts.length ? 0.2 : 0.8, maxOutputTokens: 16384 },
         }),
       },
     );
@@ -751,8 +755,10 @@ Deno.serve(async (req) => {
 
       // rewrite a transcript for sharing (shorter / longer / new wording / hashtags / language)
       case "rewrite_transcript": {
-        const row = await ownedRow("transcripts", id, me, "id,title,transcript");
-        const text = String(row.transcript ?? "").trim();
+        // a saved transcript (id), or text from voice typing (text)
+        const text = id
+          ? String((await ownedRow("transcripts", id, me, "id,title,transcript")).transcript ?? "").trim()
+          : String(body.text ?? "").trim().slice(0, 60000);
         if (!text) return json({ error: "The transcript is empty" }, 400);
         const length = ["short", "same", "long"].includes(String(body.length)) ? String(body.length) : "same";
         const language = ["hindi", "english", "hinglish"].includes(String(body.language))
@@ -786,8 +792,28 @@ Deno.serve(async (req) => {
             FAST_MODELS,
           ),
         );
-        await logActivity(me, "transcript_rewrite", { id, length, language, reword, hashtags });
+        await logActivity(me, id ? "transcript_rewrite" : "voice_rewrite", { id: id || null, length, language, reword, hashtags });
         return json({ text: out });
+      }
+
+      // voice typing: a short recording from the phone -> text (more accurate than live typing)
+      case "voice_to_text": {
+        const audio = String(body.audio ?? "");
+        const mime = String(body.mime ?? "audio/webm").split(";")[0];
+        if (!audio || !/^audio\/[a-z0-9.+-]+$/i.test(mime)) return json({ error: "No recording received" }, 400);
+        if (audio.length > 14_000_000) return json({ error: "Recording is too long (keep it under about 10 minutes)" }, 400);
+        const lang = body.language === "english" ? "english" : "hindi";
+        const text = clean(
+          await geminiText(
+            lang === "hindi"
+              ? "Write down exactly what is spoken in this recording, in Hindi (Devanagari script). Keep English words the speaker mixes in, written in Devanagari. Add proper punctuation (comma, पूर्ण विराम।, question marks) and paragraph breaks. Output only the text."
+              : "Write down exactly what is spoken in this recording, in English, with proper punctuation and paragraph breaks. Output only the text.",
+            FAST_MODELS,
+            [{ inline_data: { mime_type: mime, data: audio } }],
+          ),
+        );
+        await logActivity(me, "voice_typing", { language: lang, chars: text.length });
+        return json({ text });
       }
 
       // ---------------- script -> video ----------------

@@ -13,11 +13,14 @@
 // Users: each user logs in with their own PIN (made by the admin). Users get a
 // daily quota (FREE_T transcripts + FREE_V reels, reset at midnight India time),
 // then any extra credits the admin added. Users' items are deleted after 24 hours.
+// Downloader: audio/video from a link, FREE_D per user per day.
 
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const FREE_T = 3; // free transcripts per user per day
 const FREE_V = 1; // free reels per user per day
+const FREE_D = 2; // free downloads per user per day
+const ADMIN_KEEP_DAYS = 3; // admin's new transcripts and downloads
 const USER_KEEP_HOURS = 24;
 const USER_MAX_WORDS = 150; // about 60 seconds of narration
 const MAX_FAILS = 5; // wrong PINs allowed per 15 minutes from one network
@@ -267,26 +270,33 @@ async function authenticate(token: string): Promise<Me> {
 
 // ------------------------------------------------------------ quota --
 async function quota(userId: string) {
-  const { data, error } = await db.rpc("quota_summary", { p_user: userId, p_free_t: FREE_T, p_free_v: FREE_V });
+  const { data, error } = await db.rpc("quota_summary", {
+    p_user: userId,
+    p_free_t: FREE_T,
+    p_free_v: FREE_V,
+    p_free_d: FREE_D,
+  });
   if (error) throw error;
   return data;
 }
 
-async function takeQuota(me: Me, kind: "transcript" | "video", jobId: string) {
+type Kind = "transcript" | "video" | "download";
+const FREE: Record<Kind, number> = { transcript: FREE_T, video: FREE_V, download: FREE_D };
+
+async function takeQuota(me: Me, kind: Kind, jobId: string) {
   if (me.isAdmin || !me.userId) return;
   const { data, error } = await db.rpc("consume_quota", {
     p_user: me.userId,
     p_kind: kind,
     p_job: jobId,
-    p_free: kind === "transcript" ? FREE_T : FREE_V,
+    p_free: FREE[kind],
   });
   if (error) throw error;
   if (data === "none") {
+    const what = { transcript: "transcript", video: "video", download: "download" }[kind];
     throw new HttpError(
       429,
-      kind === "transcript"
-        ? `आज के ${FREE_T} transcript पूरे हो गए, और extra credit नहीं है। कल फिर कोशिश करें।`
-        : `आज का ${FREE_V} video पूरा हो गया, और extra credit नहीं है। कल फिर कोशिश करें।`,
+      `आज के ${FREE[kind]} ${what} पूरे हो गए, और extra credit नहीं है। कल फिर कोशिश करें।`,
     );
   }
 }
@@ -314,6 +324,44 @@ async function cleanupIfDue() {
       await db.from("videos").delete().eq("id", v.id);
     }
     await db.from("transcripts").delete().not("user_id", "is", null).lt("created_at", cutoff);
+
+    // users' downloads (always in Supabase)
+    const { data: dls } = await db
+      .from("downloads")
+      .select("id,file_path,storage")
+      .not("user_id", "is", null)
+      .lt("created_at", cutoff);
+    for (const d of dls ?? []) {
+      if (d.storage === "supabase" && d.file_path) await db.storage.from("downloads").remove([d.file_path]);
+      await db.from("downloads").delete().eq("id", d.id);
+    }
+
+    // admin: transcripts made after this rule started, and downloaded files, after ADMIN_KEEP_DAYS
+    const adminCutoff = new Date(Date.now() - ADMIN_KEEP_DAYS * 86400 * 1000).toISOString();
+    const { data: from } = await db
+      .from("app_state")
+      .select("value")
+      .eq("key", "admin_transcript_expiry_from")
+      .maybeSingle();
+    if (from?.value) {
+      await db
+        .from("transcripts")
+        .delete()
+        .is("user_id", null)
+        .gte("created_at", new Date(from.value).toISOString())
+        .lt("created_at", adminCutoff);
+    }
+    const { data: adl } = await db
+      .from("downloads")
+      .select("id,file_path,storage")
+      .is("user_id", null)
+      .eq("status", "done")
+      .eq("storage", "supabase")
+      .lt("created_at", adminCutoff);
+    for (const d of adl ?? []) {
+      if (d.file_path) await db.storage.from("downloads").remove([d.file_path]);
+      await db.from("downloads").update({ status: "expired", file_path: null }).eq("id", d.id);
+    }
     const dayAgo = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
     await db.from("login_attempts").delete().lt("created_at", dayAgo);
   } catch (e) {
@@ -326,7 +374,7 @@ function userCutoff() {
   return new Date(Date.now() - USER_KEEP_HOURS * 3600 * 1000).toISOString();
 }
 
-async function ownedRow(table: "transcripts" | "videos", id: string, me: Me, cols = "*") {
+async function ownedRow(table: "transcripts" | "videos" | "downloads", id: string, me: Me, cols = "*") {
   if (!id) throw new HttpError(400, "id नहीं मिला");
   // deno-lint-ignore no-explicit-any
   const { data, error } = await db.from(table).select(cols).eq("id", id).maybeSingle<any>();
@@ -428,7 +476,7 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
 
     case "admin_add_credit": {
       const userId = String(body.user_id ?? "");
-      const kind = body.kind === "video" ? "video" : body.kind === "transcript" ? "transcript" : "";
+      const kind = ["video", "transcript", "download"].includes(String(body.kind)) ? String(body.kind) : "";
       const amount = Math.floor(Number(body.amount));
       const validTill = String(body.valid_till ?? "");
       if (!userId || !kind) return json({ error: "User और प्रकार चुनें" }, 400);
@@ -764,6 +812,95 @@ Deno.serve(async (req) => {
         const err = await dispatch(id, "make_video.yml");
         if (err) {
           await db.from("videos").update({ status: "error", error: err }).eq("id", id);
+          return json({ error: err }, 502);
+        }
+        return json({ ok: true });
+      }
+
+      // ---------------- downloader ----------------
+      case "submit_download": {
+        let u: URL;
+        try {
+          u = new URL(String(body.url ?? "").trim());
+          if (!/^https?:$/.test(u.protocol)) throw new Error();
+        } catch {
+          return json({ error: "सही link डालें (https:// से शुरू)" }, 400);
+        }
+        const kind = body.kind === "audio" ? "audio" : "video";
+        const jobId = crypto.randomUUID();
+        await takeQuota(me, "download", jobId);
+        const { error } = await db.from("downloads").insert({
+          id: jobId,
+          user_id: me.userId,
+          url: u.toString(),
+          platform: detectPlatform(u),
+          kind,
+        });
+        if (error) {
+          await giveBackQuota(jobId);
+          throw error;
+        }
+        await logActivity(me, "download_submit", { id: jobId, platform: detectPlatform(u), url: u.toString(), kind });
+        const err = await dispatch(jobId, "download.yml");
+        if (err) {
+          await db.from("downloads").update({ status: "error", error: err }).eq("id", jobId);
+          return json({ error: err }, 502);
+        }
+        return json({ id: jobId });
+      }
+
+      case "list_downloads": {
+        let q = db
+          .from("downloads")
+          .select("id,url,platform,kind,status,progress,error,title,storage,size_bytes,duration_sec,created_at,user_id")
+          .order("created_at", { ascending: false })
+          .limit(100);
+        if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
+        const { data, error } = await q;
+        if (error) throw error;
+        const names = me.isAdmin ? await userNames() : {};
+        const items = (data ?? []).map(({ user_id, ...rest }) => ({
+          ...rest,
+          owner: me.isAdmin ? (user_id ? names[user_id] ?? "?" : null) : null,
+        }));
+        return json({ items });
+      }
+
+      case "download_link": {
+        const d = await ownedRow("downloads", id, me);
+        if (d.status !== "done" || !d.file_path) return json({ error: "File उपलब्ध नहीं है" }, 400);
+        await logActivity(me, "download_file", { id, title: d.title });
+        if (d.storage === "github") return json({ url: d.file_path, needs_github_login: true });
+        const ext = d.file_path.split(".").pop() || (d.kind === "audio" ? "mp3" : "mp4");
+        const name = (d.title || "download").replace(/[^\p{L}\p{N} _-]/gu, "").slice(0, 60) || "download";
+        const { data: s, error: e2 } = await db.storage
+          .from("downloads")
+          .createSignedUrl(d.file_path, 3600, { download: `${name}.${ext}` });
+        if (e2) throw e2;
+        return json({ url: s.signedUrl, needs_github_login: false });
+      }
+
+      case "delete_download": {
+        const d = await ownedRow("downloads", id, me, "id,title,storage,file_path");
+        if (d.storage === "supabase" && d.file_path) await db.storage.from("downloads").remove([d.file_path]);
+        const { error } = await db.from("downloads").delete().eq("id", id);
+        if (error) throw error;
+        await logActivity(me, "download_delete", { id, title: d.title });
+        return json({ ok: true });
+      }
+
+      case "retry_download": {
+        const row = await ownedRow("downloads", id, me, "id,user_id");
+        if (row.user_id) await takeQuota(me, "download", id);
+        const { error } = await db
+          .from("downloads")
+          .update({ status: "pending", error: null, progress: null, updated_at: new Date().toISOString() })
+          .eq("id", id);
+        if (error) throw error;
+        await logActivity(me, "download_retry", { id });
+        const err = await dispatch(id, "download.yml");
+        if (err) {
+          await db.from("downloads").update({ status: "error", error: err }).eq("id", id);
           return json({ error: err }, 502);
         }
         return json({ ok: true });

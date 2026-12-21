@@ -20,12 +20,14 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
+from urllib.parse import urlparse
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
 GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
 JOB_ID = os.environ["JOB_ID"]
-COOKIES_FILE = os.environ.get("COOKIES_FILE") or None
+YT_COOKIES_FILE = os.environ.get("YT_COOKIES_FILE") or None
+IG_COOKIES_FILE = os.environ.get("IG_COOKIES_FILE") or os.environ.get("COOKIES_FILE") or None
 
 # First one that works is used. Set repo variable GEMINI_MODEL to force a model.
 MODEL_CANDIDATES = [
@@ -146,17 +148,28 @@ def run(cmd, timeout=1800):
     return p.stdout
 
 
-def ytdlp_base():
+def cookies_for(url):
+    """The right cookies file for the link (YouTube / Instagram), if that secret is set."""
+    host = (urlparse(url).hostname or "").lower() if url else ""
+    if ("youtube.com" in host or host == "youtu.be") and YT_COOKIES_FILE:
+        return YT_COOKIES_FILE
+    if "instagram.com" in host and IG_COOKIES_FILE:
+        return IG_COOKIES_FILE
+    return None
+
+
+def ytdlp_base(url=""):
     cmd = ["yt-dlp", "--no-playlist", "--no-warnings", "--quiet"]
-    if COOKIES_FILE:
-        cmd += ["--cookies", COOKIES_FILE]
+    ck = cookies_for(url)
+    if ck:
+        cmd += ["--cookies", ck]
     return cmd
 
 
 def get_info(url):
     """Title + duration (seconds) without downloading. Returns (None, None) on failure."""
     try:
-        out = run(ytdlp_base() + ["--skip-download", "--dump-single-json", url], timeout=180)
+        out = run(ytdlp_base(url) + ["--skip-download", "--dump-single-json", url], timeout=180)
         info = json.loads(out)
         dur = info.get("duration")
         return info.get("title"), (int(dur) if dur else None)
@@ -169,6 +182,8 @@ def friendly_error(msg: str, platform: str) -> str:
     m = msg.lower()
     if platform == "instagram" and ("login" in m or "cookie" in m or "rate" in m):
         return "Instagram ने video नहीं दिया (login/cookies की ज़रूरत)। IG_COOKIES secret नया करें।"
+    if "sign in to confirm" in m or "not a bot" in m:
+        return "YouTube ने server को रोका (cookies की ज़रूरत)। YT_COOKIES secret नया करें।"
     if "private" in m or "unavailable" in m or "not available" in m:
         return "Video private है या हटाया जा चुका है।"
     if "429" in m or "resource_exhausted" in m or "quota" in m:
@@ -449,7 +464,7 @@ def transcribe_youtube_link(url, duration, prompt):
 def transcribe_by_download(url, prompt):
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
-        run(ytdlp_base() + ["-f", "bestaudio/best", "-o", str(td / "src.%(ext)s"), url], timeout=1800)
+        run(ytdlp_base(url) + ["-f", "bestaudio/best", "-o", str(td / "src.%(ext)s"), url], timeout=1800)
         src = next(td.glob("src.*"), None)
         if not src:
             raise RuntimeError("audio download failed")

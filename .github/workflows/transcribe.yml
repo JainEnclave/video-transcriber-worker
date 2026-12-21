@@ -29,16 +29,25 @@ jobs:
           fi
           ffmpeg -version | head -1
 
-      - name: Install Python packages (always latest yt-dlp)
-        run: pip install --quiet --upgrade yt-dlp requests
+      - uses: denoland/setup-deno@v2   # JavaScript runtime yt-dlp needs for YouTube
+        with:
+          deno-version: v2.x
 
-      - name: Write Instagram cookies
+      - name: Install Python packages (always latest yt-dlp)
+        run: pip install --quiet --upgrade "yt-dlp[default]" requests
+
+      - name: Write cookies (YouTube / Instagram)
         env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
           IG_COOKIES: ${{ secrets.IG_COOKIES }}
         run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > "$RUNNER_TEMP/yt_cookies.txt"
+            echo "YT_COOKIES_FILE=$RUNNER_TEMP/yt_cookies.txt" >> "$GITHUB_ENV"
+          fi
           if [ -n "$IG_COOKIES" ]; then
-            printf '%s\n' "$IG_COOKIES" > "$RUNNER_TEMP/cookies.txt"
-            echo "COOKIES_FILE=$RUNNER_TEMP/cookies.txt" >> "$GITHUB_ENV"
+            printf '%s\n' "$IG_COOKIES" > "$RUNNER_TEMP/ig_cookies.txt"
+            echo "IG_COOKIES_FILE=$RUNNER_TEMP/ig_cookies.txt" >> "$GITHUB_ENV"
           fi
 
       - name: Transcribe

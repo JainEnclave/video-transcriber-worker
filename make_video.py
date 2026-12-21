@@ -145,15 +145,16 @@ def gh(method, url, **kw):
     return requests.request(method, url, headers=headers, timeout=kw.pop("timeout", 60), **kw)
 
 
-def gh_release_upload(src: Path, title):
+def gh_release_upload(src: Path, title, name="video.mp4", mime="video/mp4", job_id=None, prefix="vid"):
     if not (GH_TOKEN and GH_REPO):
-        raise RuntimeError("Video 48 MB से बड़ा है, पर MEDIA_REPO / MEDIA_TOKEN set नहीं है")
-    tag = f"vid-{VIDEO_ID[:8]}-{int(time.time())}"
+        raise RuntimeError("File 48 MB से बड़ी है, पर MEDIA_REPO / MEDIA_TOKEN set नहीं है")
+    job_id = job_id or VIDEO_ID
+    tag = f"{prefix}-{job_id[:8]}-{int(time.time())}"
     r = gh(
         "POST",
         f"https://api.github.com/repos/{GH_REPO}/releases",
         json={"tag_name": tag, "target_commitish": "main", "name": (title or "video")[:100],
-              "body": f"video {VIDEO_ID} (auto-deleted after {KEEP_DAYS} days)", "prerelease": True},
+              "body": f"{prefix} {job_id} (auto-deleted after {KEEP_DAYS} days)", "prerelease": True},
     )
     if r.status_code >= 300:
         raise RuntimeError(f"GitHub release HTTP {r.status_code}: {r.text[:300]}")
@@ -162,8 +163,8 @@ def gh_release_upload(src: Path, title):
         a = gh(
             "POST",
             f"https://uploads.github.com/repos/{GH_REPO}/releases/{rel['id']}/assets",
-            params={"name": "video.mp4"},
-            headers={"Content-Type": "video/mp4"},
+            params={"name": name},
+            headers={"Content-Type": mime},
             data=fh,
             timeout=1800,
         )
@@ -224,6 +225,34 @@ def cleanup_expired():
                                            "created_at": f"lt.{user_cutoff}"}):
             sb_delete("transcripts", t["id"])
             log("user transcript deleted", t["id"])
+
+        # downloads: users' after 24 h (deleted), admin's files after KEEP_DAYS (row kept as 'expired')
+        for d in sb_select("downloads", {"select": "id,storage,file_path",
+                                         "user_id": "not.is.null", "created_at": f"lt.{user_cutoff}"}):
+            if d["storage"] == "supabase" and d["file_path"]:
+                storage_remove("downloads", [d["file_path"]])
+            sb_delete("downloads", d["id"])
+            log("user download deleted", d["id"])
+        for d in sb_select("downloads", {"select": "id,storage,file_path", "status": "eq.done",
+                                         "user_id": "is.null", "created_at": f"lt.{cutoff}"}):
+            if d["storage"] == "supabase" and d["file_path"]:
+                storage_remove("downloads", [d["file_path"]])
+            elif d["storage"] == "github":
+                gh_release_delete_by_url(d["file_path"])
+            requests.patch(f"{SUPABASE_URL}/rest/v1/downloads", params={"id": f"eq.{d['id']}"},
+                           headers=sb_headers({"Content-Type": "application/json"}),
+                           data=json.dumps({"status": "expired", "file_path": None}), timeout=30)
+            log("download expired", d["id"])
+
+        # admin's transcripts made after the 3-day rule started (older ones are left alone)
+        st = sb_select("app_state", {"select": "value", "key": "eq.admin_transcript_expiry_from"})
+        if st and st[0].get("value"):
+            start = datetime.fromisoformat(st[0]["value"].replace(" ", "T").replace("+00", "+00:00")
+                                           if st[0]["value"].endswith("+00") else st[0]["value"].replace(" ", "T"))
+            for t in sb_select("transcripts", {"select": "id", "user_id": "is.null",
+                                               "and": f"(created_at.gte.{start.isoformat()},created_at.lt.{cutoff})"}):
+                sb_delete("transcripts", t["id"])
+                log("admin transcript deleted", t["id"])
 
         # leftover recordings: admin's (top level) after KEEP_DAYS, users' (in folders) after 24 h
         old = []

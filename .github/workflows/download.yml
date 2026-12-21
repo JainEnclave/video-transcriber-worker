@@ -1,0 +1,61 @@
+name: Download
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Row id in the downloads table"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends ffmpeg
+          fi
+          ffmpeg -version | head -1
+
+      - uses: denoland/setup-deno@v2   # JavaScript runtime yt-dlp needs for YouTube
+        with:
+          deno-version: v2.x
+
+      - name: Install Python packages (always latest yt-dlp)
+        run: pip install --quiet --upgrade "yt-dlp[default]" requests
+
+      - name: Write cookies (YouTube / Instagram)
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          IG_COOKIES: ${{ secrets.IG_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > "$RUNNER_TEMP/yt_cookies.txt"
+            echo "YT_COOKIES_FILE=$RUNNER_TEMP/yt_cookies.txt" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$IG_COOKIES" ]; then
+            printf '%s\n' "$IG_COOKIES" > "$RUNNER_TEMP/ig_cookies.txt"
+            echo "IG_COOKIES_FILE=$RUNNER_TEMP/ig_cookies.txt" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download
+        env:
+          DOWNLOAD_ID: ${{ inputs.job_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          # files over 48 MB (admin only) go to this private repo as Releases
+          MEDIA_REPO: ${{ vars.MEDIA_REPO || 'JainEnclave/video-transcriber-media' }}
+          MEDIA_TOKEN: ${{ secrets.MEDIA_TOKEN }}
+        run: python download.py

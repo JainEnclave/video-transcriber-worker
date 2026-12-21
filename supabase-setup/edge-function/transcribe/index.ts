@@ -96,7 +96,7 @@ function detectPlatform(u: URL): string {
 async function dispatch(jobId: string, workflow = "transcribe.yml"): Promise<string | null> {
   const token = Deno.env.get("GITHUB_TOKEN");
   const repo = Deno.env.get("GITHUB_REPO");
-  if (!token || !repo) return "GITHUB_TOKEN / GITHUB_REPO secret नहीं मिला";
+  if (!token || !repo) return "GITHUB_TOKEN / GITHUB_REPO secret not found";
   const r = await fetch(
     `https://api.github.com/repos/${repo}/actions/workflows/${workflow}/dispatches`,
     {
@@ -112,14 +112,14 @@ async function dispatch(jobId: string, workflow = "transcribe.yml"): Promise<str
     },
   );
   if (r.status === 204) return null;
-  return `GitHub ने काम शुरू नहीं किया (HTTP ${r.status}): ${(await r.text()).slice(0, 200)}`;
+  return `GitHub did not start the job (HTTP ${r.status}): ${(await r.text()).slice(0, 200)}`;
 }
 
 const GEMINI_MODELS = ["gemini-flash-latest", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash"];
 
 async function geminiText(prompt: string): Promise<string> {
   const key = Deno.env.get("GEMINI_API_KEY");
-  if (!key) throw new Error("Supabase में GEMINI_API_KEY secret नहीं मिला");
+  if (!key) throw new Error("GEMINI_API_KEY secret not found in Supabase");
   let last = "";
   for (const model of GEMINI_MODELS) {
     const r = await fetch(
@@ -146,9 +146,9 @@ async function geminiText(prompt: string): Promise<string> {
       .join("")
       .trim();
     if (text) return text;
-    last = `${model}: खाली जवाब`;
+    last = `${model}: empty reply`;
   }
-  throw new Error("Gemini अभी जवाब नहीं दे रहा (" + last + ")। थोड़ी देर बाद कोशिश करें।");
+  throw new Error("Gemini is not responding right now (" + last + "). Please try again in a while.");
 }
 
 // Hindi narration runs at about 2.3 words per second
@@ -207,7 +207,7 @@ async function login(req: Request, pin: string) {
     .eq("ok", false)
     .gte("created_at", since);
   if ((count ?? 0) >= MAX_FAILS)
-    return json({ error: "बहुत बार गलत PIN डाला गया। 15 मिनट बाद कोशिश करें।" }, 429);
+    return json({ error: "Too many wrong PINs. Please try again after 15 minutes." }, 429);
 
   const appPin = Deno.env.get("APP_PIN") ?? "";
   let me: Me | null = null;
@@ -218,7 +218,7 @@ async function login(req: Request, pin: string) {
       const u = await findUserByPin(pin);
       if (u && !u.active) {
         await db.from("login_attempts").insert({ ip_hash: ipHash, ok: true });
-        return json({ error: "यह account अभी बंद है। Admin से संपर्क करें।" }, 403);
+        return json({ error: "This account is inactive. Please contact the Admin." }, 403);
       }
       if (u) me = { isAdmin: false, userId: u.id, name: u.name };
     }
@@ -226,7 +226,7 @@ async function login(req: Request, pin: string) {
   await db.from("login_attempts").insert({ ip_hash: ipHash, ok: !!me });
   if (!me) {
     await new Promise((r) => setTimeout(r, 1200));
-    return json({ error: "गलत PIN" }, 401);
+    return json({ error: "Wrong PIN" }, 401);
   }
   const token = randomHex(32);
   await db.from("app_sessions").insert({
@@ -240,14 +240,14 @@ async function login(req: Request, pin: string) {
 }
 
 async function authenticate(token: string): Promise<Me> {
-  if (!/^[0-9a-f]{64}$/.test(token)) throw new HttpError(401, "फिर से PIN डालें");
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new HttpError(401, "Please enter your PIN again");
   const hash = await sha256(token);
   const { data: s } = await db
     .from("app_sessions")
     .select("user_id,is_admin,last_used_at")
     .eq("token_hash", hash)
     .maybeSingle();
-  if (!s) throw new HttpError(401, "फिर से PIN डालें");
+  if (!s) throw new HttpError(401, "Please enter your PIN again");
   let me: Me;
   if (s.is_admin) {
     me = { isAdmin: true, userId: null, name: ADMIN_NAME };
@@ -255,7 +255,7 @@ async function authenticate(token: string): Promise<Me> {
     const { data: u } = await db.from("app_users").select("id,name,active").eq("id", s.user_id).maybeSingle();
     if (!u || !u.active) {
       await db.from("app_sessions").delete().eq("token_hash", hash);
-      throw new HttpError(401, "यह account अभी बंद है");
+      throw new HttpError(401, "This account is inactive");
     }
     me = { isAdmin: false, userId: u.id, name: u.name };
   }
@@ -296,7 +296,7 @@ async function takeQuota(me: Me, kind: Kind, jobId: string) {
     const what = { transcript: "transcript", video: "video", download: "download" }[kind];
     throw new HttpError(
       429,
-      `आज के ${FREE[kind]} ${what} पूरे हो गए, और extra credit नहीं है। कल फिर कोशिश करें।`,
+      `Today's ${FREE[kind]} ${what}(s) are used up and there are no extra credits. Please try again tomorrow.`,
     );
   }
 }
@@ -375,15 +375,15 @@ function userCutoff() {
 }
 
 async function ownedRow(table: "transcripts" | "videos" | "downloads", id: string, me: Me, cols = "*") {
-  if (!id) throw new HttpError(400, "id नहीं मिला");
+  if (!id) throw new HttpError(400, "id missing");
   // deno-lint-ignore no-explicit-any
   const { data, error } = await db.from(table).select(cols).eq("id", id).maybeSingle<any>();
   if (error) throw error;
-  if (!data) throw new HttpError(404, "नहीं मिला");
+  if (!data) throw new HttpError(404, "Not found");
   if (!me.isAdmin) {
     // deno-lint-ignore no-explicit-any
     const { data: own } = await db.from(table).select("user_id,created_at").eq("id", id).single<any>();
-    if (own.user_id !== me.userId || own.created_at < userCutoff()) throw new HttpError(404, "नहीं मिला");
+    if (own.user_id !== me.userId || own.created_at < userCutoff()) throw new HttpError(404, "Not found");
   }
   return data;
 }
@@ -413,7 +413,7 @@ async function newUniquePin(): Promise<string> {
     }
     if (!used) return pin;
   }
-  throw new Error("नया PIN नहीं बन पाया, फिर कोशिश करें");
+  throw new Error("Could not create a new PIN, please try again");
 }
 
 async function adminAction(action: string, body: Record<string, unknown>, me: Me) {
@@ -432,7 +432,7 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
     case "admin_add_user": {
       const name = String(body.name ?? "").trim().slice(0, 60);
       const mobile = String(body.mobile ?? "").replace(/[^\d+]/g, "").slice(0, 15) || null;
-      if (!name) return json({ error: "नाम लिखें" }, 400);
+      if (!name) return json({ error: "Enter a name" }, 400);
       const pin = await newUniquePin();
       const salt = randomHex(16);
       const { data, error } = await db
@@ -446,7 +446,7 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
     }
 
     case "admin_reset_pin": {
-      if (!id) return json({ error: "id नहीं मिला" }, 400);
+      if (!id) return json({ error: "id missing" }, 400);
       const pin = await newUniquePin();
       const salt = randomHex(16);
       const { data: u, error } = await db
@@ -462,7 +462,7 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
     }
 
     case "admin_update_user": {
-      if (!id) return json({ error: "id नहीं मिला" }, 400);
+      if (!id) return json({ error: "id missing" }, 400);
       const patch: Record<string, unknown> = {};
       if (typeof body.active === "boolean") patch.active = body.active;
       if (typeof body.name === "string" && body.name.trim()) patch.name = body.name.trim().slice(0, 60);
@@ -479,9 +479,9 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
       const kind = ["video", "transcript", "download"].includes(String(body.kind)) ? String(body.kind) : "";
       const amount = Math.floor(Number(body.amount));
       const validTill = String(body.valid_till ?? "");
-      if (!userId || !kind) return json({ error: "User और प्रकार चुनें" }, 400);
-      if (!(amount > 0 && amount <= 1000)) return json({ error: "Credits की गिनती सही डालें" }, 400);
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(validTill)) return json({ error: "मान्य तारीख चुनें" }, 400);
+      if (!userId || !kind) return json({ error: "Choose the user and type" }, 400);
+      if (!(amount > 0 && amount <= 1000)) return json({ error: "Enter a valid number of credits" }, 400);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(validTill)) return json({ error: "Choose a valid date" }, 400);
       const { data: u } = await db.from("app_users").select("name").eq("id", userId).single();
       const { error } = await db.from("credits").insert({
         user_id: userId,
@@ -549,7 +549,7 @@ Deno.serve(async (req) => {
     const id = typeof body.id === "string" ? body.id : "";
 
     if (action.startsWith("admin_")) {
-      if (!me.isAdmin) return json({ error: "यह सिर्फ़ Admin के लिए है" }, 403);
+      if (!me.isAdmin) return json({ error: "This is for the Admin only" }, 403);
       return await adminAction(action, body, me);
     }
 
@@ -574,7 +574,7 @@ Deno.serve(async (req) => {
           u = new URL(String(body.url ?? "").trim());
           if (!/^https?:$/.test(u.protocol)) throw new Error();
         } catch {
-          return json({ error: "सही video link डालें (https:// से शुरू)" }, 400);
+          return json({ error: "Enter a valid video link (starting with https://)" }, 400);
         }
         const jobId = crypto.randomUUID();
         await takeQuota(me, "transcript", jobId);
@@ -649,7 +649,7 @@ Deno.serve(async (req) => {
       // ---------------- script -> video ----------------
       case "write_script": {
         const topic = String(body.topic ?? "").trim();
-        if (!topic) return json({ error: "विषय लिखें" }, 400);
+        if (!topic) return json({ error: "Enter a topic" }, 400);
         const lengthKey = me.isAdmin ? String(body.length ?? "reel") : "reel";
         const len = LENGTHS[lengthKey] ?? LENGTHS.reel;
         const min = Math.round(len.max * 0.75);
@@ -705,24 +705,24 @@ Deno.serve(async (req) => {
 
       case "create_video": {
         const voice = String(body.voice ?? "ai_male");
-        if (!VOICES.includes(voice)) return json({ error: "आवाज़ चुनें" }, 400);
+        if (!VOICES.includes(voice)) return json({ error: "Choose a voice" }, 400);
         const script = String(body.script ?? "").trim();
         const recording_path = typeof body.recording_path === "string" ? body.recording_path : null;
         if (voice === "own_recording" && !recording_path)
-          return json({ error: "पहले अपनी recording upload करें" }, 400);
+          return json({ error: "Upload your recording first" }, 400);
         if (recording_path && !me.isAdmin && !recording_path.startsWith(ownerFolder(me)))
-          return json({ error: "Recording नहीं मिली" }, 400);
-        if (voice !== "own_recording" && script.length < 20) return json({ error: "Script बहुत छोटी है" }, 400);
+          return json({ error: "Recording not found" }, 400);
+        if (voice !== "own_recording" && script.length < 20) return json({ error: "The script is too short" }, 400);
         if (!me.isAdmin && voice !== "own_recording" && wordCount(script) > USER_MAX_WORDS)
           return json(
-            { error: `Reel 60 सेकंड तक का ही बन सकता है। Script ${USER_MAX_WORDS} शब्दों तक रखें (अभी ${wordCount(script)})।` },
+            { error: `A reel can be up to 60 seconds. Keep the script to ${USER_MAX_WORDS} words (now ${wordCount(script)}).` },
             400,
           );
         if (voice === "own_clone") {
           const folder = ownerFolder(me);
           const { data } = await db.storage.from("voice").list(folder.replace(/\/$/, ""));
           if (!(data ?? []).some((x) => x.name.startsWith("sample.")))
-            return json({ error: "पहले अपनी आवाज़ का नमूना upload करें" }, 400);
+            return json({ error: "Upload your voice sample first" }, 400);
         }
         const jobId = crypto.randomUUID();
         await takeQuota(me, "video", jobId);
@@ -779,7 +779,7 @@ Deno.serve(async (req) => {
 
       case "video_link": {
         const v = await ownedRow("videos", id, me);
-        if (v.status !== "done" || !v.video_path) return json({ error: "Video उपलब्ध नहीं है" }, 400);
+        if (v.status !== "done" || !v.video_path) return json({ error: "Video is not available" }, 400);
         await logActivity(me, "video_download", { id, title: v.title });
         if (v.storage === "github") return json({ url: v.video_path, needs_github_login: true });
         const name = (v.title || "video").replace(/[^\p{L}\p{N} _-]/gu, "").slice(0, 60) || "video";
@@ -824,7 +824,7 @@ Deno.serve(async (req) => {
           u = new URL(String(body.url ?? "").trim());
           if (!/^https?:$/.test(u.protocol)) throw new Error();
         } catch {
-          return json({ error: "सही link डालें (https:// से शुरू)" }, 400);
+          return json({ error: "Enter a valid link (starting with https://)" }, 400);
         }
         const kind = body.kind === "audio" ? "audio" : "video";
         const jobId = crypto.randomUUID();
@@ -868,7 +868,7 @@ Deno.serve(async (req) => {
 
       case "download_link": {
         const d = await ownedRow("downloads", id, me);
-        if (d.status !== "done" || !d.file_path) return json({ error: "File उपलब्ध नहीं है" }, 400);
+        if (d.status !== "done" || !d.file_path) return json({ error: "File is not available" }, 400);
         await logActivity(me, "download_file", { id, title: d.title });
         if (d.storage === "github") return json({ url: d.file_path, needs_github_login: true });
         const ext = d.file_path.split(".").pop() || (d.kind === "audio" ? "mp3" : "mp4");
@@ -912,6 +912,6 @@ Deno.serve(async (req) => {
   } catch (e) {
     if (e instanceof HttpError) return json({ error: e.message }, e.status);
     console.error(e);
-    return json({ error: "Server गड़बड़ी: " + (e as Error).message }, 500);
+    return json({ error: "Server error: " + (e as Error).message }, 500);
   }
 });

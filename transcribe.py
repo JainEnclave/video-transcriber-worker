@@ -181,16 +181,16 @@ def get_info(url):
 def friendly_error(msg: str, platform: str) -> str:
     m = msg.lower()
     if platform == "instagram" and ("login" in m or "cookie" in m or "rate" in m):
-        return "Instagram ने video नहीं दिया (login/cookies की ज़रूरत)। IG_COOKIES secret नया करें।"
+        return "Instagram did not give the video (login/cookies needed). Renew the IG_COOKIES secret."
     if "sign in to confirm" in m or "not a bot" in m:
-        return "YouTube ने server को रोका (cookies की ज़रूरत)। YT_COOKIES secret नया करें।"
+        return "YouTube blocked the server (cookies needed). Renew the YT_COOKIES secret."
     if "private" in m or "unavailable" in m or "not available" in m:
-        return "Video private है या हटाया जा चुका है।"
+        return "The video is private or has been removed."
     if "429" in m or "resource_exhausted" in m or "quota" in m:
-        return "Gemini की free सीमा अभी भर गई है। थोड़ी देर बाद 'दोबारा कोशिश' दबाएँ।"
+        return "Gemini's free limit is used up for now. Press 'Retry' after a while."
     if "unsupported url" in m:
-        return "यह link समर्थित नहीं है।"
-    return "गड़बड़ी: " + msg[-300:]
+        return "This link is not supported."
+    return "Error: " + msg[-300:]
 
 
 # ------------------------------------------------------------------ Gemini --

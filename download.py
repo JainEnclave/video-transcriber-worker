@@ -76,18 +76,18 @@ def fetch(url, kind, height, work: Path, audio_kbps):
     files = [f for f in work.glob("dl.*") if f.suffix == want] or \
             [f for f in work.glob("dl.*") if f.suffix not in (".json", ".part")]
     if not files:
-        raise RuntimeError("download हुई file नहीं मिली")
+        raise RuntimeError("Downloaded file not found")
     return files[0], info
 
 
 def friendly(msg, platform):
     m = msg.lower()
-    if "48 mb" in m or "नहीं मिली" in msg:
+    if "48 mb" in m or "not found" in m:
         return msg[-300:]
     if "429" in m or "too many requests" in m or "rate-limit" in m or "rate limit" in m:
-        return "Site ने अभी रोक दिया (बहुत requests)। थोड़ी देर बाद 'दोबारा कोशिश' दबाएँ।"
+        return "The site blocked us for now (too many requests). Press 'Retry' after a while."
     if "requested format is not available" in m:
-        return "इस link पर download लायक file नहीं मिली।"
+        return "No downloadable file was found at this link."
     return T.friendly_error(msg, platform)
 
 
@@ -97,7 +97,7 @@ def main():
     is_user = bool(job.get("user_id"))
     T.mask(url)
     log(f"Download {DOWNLOAD_ID}: {platform} {kind} user={is_user}")
-    update(status="processing", error=None, progress="Download शुरू हो रहा है")
+    update(status="processing", error=None, progress="Starting download")
     M.cleanup_expired()
 
     with tempfile.TemporaryDirectory() as td:
@@ -105,7 +105,7 @@ def main():
         heights = [720, 480, 360] if is_user else [1080]
         src, info = None, {}
         for h in heights:
-            progress("Download हो रहा है" if h == heights[0] else f"File बड़ी है, {h}p में फिर से ले रहे हैं")
+            progress("Downloading" if h == heights[0] else f"File is large, trying again at {h}p")
             src, info = fetch(url, kind, h, work, 128 if is_user else 192)
             size = src.stat().st_size
             log(f"got {kind} {h}p: {size / 1e6:.1f} MB")
@@ -113,7 +113,7 @@ def main():
                 break
         size = src.stat().st_size
         if is_user and size > MAX_SUPABASE:
-            raise RuntimeError("File 48 MB से बड़ी है। छोटा video चुनें या सिर्फ़ Audio लें।")
+            raise RuntimeError("File is larger than 48 MB. Choose a shorter video or take audio only.")
 
         title = (info.get("title") or "").strip() or None
         if title:
@@ -122,7 +122,7 @@ def main():
         ext = src.suffix.lstrip(".")
         mime = "audio/mpeg" if ext == "mp3" else "video/mp4"
 
-        progress("Save हो रहा है")
+        progress("Saving")
         if size <= MAX_SUPABASE:
             path = f"{job.get('user_id') or 'admin'}/{DOWNLOAD_ID}.{ext}"
             M.storage_upload("downloads", path, src, mime)

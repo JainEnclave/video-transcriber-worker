@@ -147,7 +147,7 @@ def gh(method, url, **kw):
 
 def gh_release_upload(src: Path, title, name="video.mp4", mime="video/mp4", job_id=None, prefix="vid"):
     if not (GH_TOKEN and GH_REPO):
-        raise RuntimeError("File 48 MB से बड़ी है, पर MEDIA_REPO / MEDIA_TOKEN set नहीं है")
+        raise RuntimeError("File is larger than 48 MB, but MEDIA_REPO / MEDIA_TOKEN is not set")
     job_id = job_id or VIDEO_ID
     tag = f"{prefix}-{job_id[:8]}-{int(time.time())}"
     r = gh(
@@ -503,7 +503,7 @@ def tts_ai(text, voice, out_path):
             last = e
             log(f"edge-tts retry {attempt + 1}: {e}")
             time.sleep(3 * (attempt + 1))
-    raise RuntimeError(f"AI आवाज़ नहीं बनी (Microsoft TTS): {last}")
+    raise RuntimeError(f"Could not make the AI voice (Microsoft TTS): {last}")
 
 
 
@@ -551,14 +551,14 @@ _clone = {}
 
 def tts_clone(text, sample: Path, out_path):
     if "model" not in _clone:
-        progress("आपकी आवाज़ का model install हो रहा है")
+        progress("Installing your voice model")
         run([sys.executable, "-m", "pip", "install", "-q", "pocket-tts", "scipy",
              "--extra-index-url", "https://download.pytorch.org/whl/cpu"], timeout=1800)
     import scipy.io.wavfile
     from pocket_tts import TTSModel
 
     if "model" not in _clone:
-        progress("आपकी आवाज़ का model load हो रहा है")
+        progress("Loading your voice model")
         m = TTSModel.load_model(config="hf://saryps-labs/pocket-tts-hindi/config.yaml")
         _clone["model"] = m
         _clone["state"] = m.get_state_for_audio_prompt(str(sample), truncate=True)
@@ -609,7 +609,7 @@ def captions_even(text, start, end, max_words):
 
 def transcribe_recording(path: Path):
     """Gemini: speech segments with start/end seconds."""
-    progress("आपकी recording पढ़ी जा रही है")
+    progress("Reading your recording")
     f = T.gemini_upload(path, "audio/mpeg")
     try:
         prompt = (
@@ -630,7 +630,7 @@ def transcribe_recording(path: Path):
         if t and b > a:
             out.append((a, b, t))
     if not out:
-        raise RuntimeError("Recording में बोली नहीं मिली")
+        raise RuntimeError("No speech found in the recording")
     return sorted(out)
 
 
@@ -882,7 +882,7 @@ def main():
     job = sb_get("videos", VIDEO_ID)
     log(f"Video {VIDEO_ID}: format={job['format']} quality={job['quality']} voice={job['voice']} "
         f"ai_images={job['ai_images']} subtitles={job['subtitles']} non_commercial={job['non_commercial']}")
-    sb_update(status="processing", error=None, progress="शुरू हो रहा है")
+    sb_update(status="processing", error=None, progress="Starting")
     cleanup_expired()
     is_user = bool(job.get("user_id"))
 
@@ -905,7 +905,7 @@ def main():
             to_wav(mp3, narration)
             total = media_duration(narration)
             if is_user and total > USER_MAX_SECONDS:
-                raise RuntimeError(f"Recording {total:.0f} सेकंड की है, 60 सेकंड तक की ही चल सकती है")
+                raise RuntimeError(f"The recording is {total:.0f} seconds long; only up to 60 seconds is allowed")
             segs = transcribe_recording(mp3)
             # group segments into scenes of ~5 s (reel) / ~10 s (long)
             target = 5.0 if vertical else 10.0
@@ -928,13 +928,13 @@ def main():
         else:
             sentences = split_sentences(job["script"])
             if not sentences:
-                raise RuntimeError("Script खाली है")
+                raise RuntimeError("The script is empty")
             sample = None
             if job["voice"] == "own_clone":
                 folder = job["user_id"] or ""     # users: own folder; admin: top level
                 vs = [f["name"] for f in storage_list("voice", folder) if f["name"].startswith("sample.")]
                 if not vs:
-                    raise RuntimeError("आपकी आवाज़ का नमूना नहीं मिला")
+                    raise RuntimeError("Your voice sample was not found")
                 src_path = f"{folder}/{vs[0]}" if folder else vs[0]
                 sample_src = storage_download("voice", src_path, work / vs[0])
                 sample = work / "sample.wav"
@@ -954,10 +954,10 @@ def main():
                 trim_silence(raw, w)
                 done_n[0] += 1
                 if done_n[0] % 5 == 0:
-                    progress(f"आवाज़ बन रही है ({done_n[0]}/{len(sentences)})")
+                    progress(f"Making the voice ({done_n[0]}/{len(sentences)})")
                 return w, words
 
-            progress(f"आवाज़ बन रही है (0/{len(sentences)})")
+            progress(f"Making the voice (0/{len(sentences)})")
             workers = 1 if sample is not None else 4
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 spoken = list(ex.map(speak, range(len(sentences))))
@@ -1042,7 +1042,7 @@ def main():
             scene_durs = [b2 - a2 for a2, b2 in zip(starts, starts[1:] + [total])]
 
         log(f"{len(texts)} scenes, {total:.1f} s")
-        progress(f"दृश्य खोजे जा रहे हैं ({len(texts)})")
+        progress(f"Finding visuals ({len(texts)} scenes)")
         title, plans = plan_visuals(texts)
         if title and not job.get("title"):
             T.mask(title)
@@ -1050,14 +1050,14 @@ def main():
 
         # visuals (network bound -> parallel), then clips (cpu bound)
         picks = choose_stock(texts, plans, H > W)
-        progress("दृश्य बनाए जा रहे हैं")
+        progress("Preparing visuals")
         with ThreadPoolExecutor(max_workers=6) as ex:
             visuals = list(ex.map(lambda i: get_visual(i, plans[i], job, W, H, work, picks[i]),
                                   range(len(texts))))
         kinds = [k for k, _ in visuals]
         log("visuals:", {k: kinds.count(k) for k in set(kinds)})
 
-        progress("Video जोड़ा जा रहा है")
+        progress("Joining the video")
         clips = [work / f"c{i:04d}.mp4" for i in range(len(texts))]
         done = [0]
 
@@ -1070,7 +1070,7 @@ def main():
                 render_clip("color", None, scene_durs[i], W, H, clips[i])
             done[0] += 1
             if done[0] % 10 == 0:
-                progress(f"Video जोड़ा जा रहा है ({done[0]}/{len(clips)})")
+                progress(f"Joining the video ({done[0]}/{len(clips)})")
 
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
             list(ex.map(mk, range(len(clips))))
@@ -1084,7 +1084,7 @@ def main():
             write_ass(captions, W, H, subs)
             vf = f"ass={subs}"
 
-        progress("आख़िरी video बन रहा है")
+        progress("Making the final video")
         out = work / "final.mp4"
         crf = "23" if vertical else "26"
         # users' reels are kept small (about 5 MB for 60 s) to save Supabase download quota
@@ -1102,7 +1102,7 @@ def main():
 
         size = out.stat().st_size
         log(f"final: {size / 1e6:.1f} MB, {total:.1f} s")
-        progress("Video save हो रहा है")
+        progress("Saving the video")
         if size <= SUPABASE_MAX:
             path = f"{VIDEO_ID}.mp4"
             storage_upload("videos", path, out, "video/mp4")
@@ -1124,7 +1124,7 @@ if __name__ == "__main__":
         msg = str(e)
         log("FAILED:", msg)
         try:
-            sb_update(status="error", progress=None, error="गड़बड़ी: " + msg[-400:])
+            sb_update(status="error", progress=None, error="Error: " + msg[-400:])
         except Exception:  # noqa: BLE001
             pass
         sys.exit(1)

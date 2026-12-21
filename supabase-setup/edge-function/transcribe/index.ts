@@ -117,11 +117,11 @@ async function dispatch(jobId: string, workflow = "transcribe.yml"): Promise<str
 
 const GEMINI_MODELS = ["gemini-flash-latest", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash"];
 
-async function geminiText(prompt: string): Promise<string> {
+async function geminiText(prompt: string, models = GEMINI_MODELS): Promise<string> {
   const key = Deno.env.get("GEMINI_API_KEY");
   if (!key) throw new Error("GEMINI_API_KEY secret not found in Supabase");
   let last = "";
-  for (const model of GEMINI_MODELS) {
+  for (const model of models) {
     const r = await fetch(
       `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
       {
@@ -150,6 +150,9 @@ async function geminiText(prompt: string): Promise<string> {
   }
   throw new Error("Gemini is not responding right now (" + last + "). Please try again in a while.");
 }
+
+// light, fast models first for quick text jobs (rewriting a transcript for sharing)
+const FAST_MODELS = ["gemini-flash-lite-latest", "gemini-2.5-flash-lite", ...GEMINI_MODELS];
 
 // Hindi narration runs at about 2.3 words per second
 const LENGTHS: Record<string, { desc: string; max: number }> = {
@@ -744,6 +747,47 @@ Deno.serve(async (req) => {
           return json({ error: err }, 502);
         }
         return json({ ok: true });
+      }
+
+      // rewrite a transcript for sharing (shorter / longer / new wording / hashtags / language)
+      case "rewrite_transcript": {
+        const row = await ownedRow("transcripts", id, me, "id,title,transcript");
+        const text = String(row.transcript ?? "").trim();
+        if (!text) return json({ error: "The transcript is empty" }, 400);
+        const length = ["short", "same", "long"].includes(String(body.length)) ? String(body.length) : "same";
+        const language = ["hindi", "english", "hinglish"].includes(String(body.language))
+          ? String(body.language)
+          : "hindi";
+        const reword = body.reword === true;
+        const hashtags = body.hashtags === true;
+        const rules = [
+          length === "short"
+            ? "Make it about half as long: keep only the main points, in flowing sentences."
+            : length === "long"
+              ? "Make it somewhat longer (about 1.5 times): explain the points a little more, add no new facts."
+              : "Keep about the same length.",
+          reword
+            ? "Rewrite it in fresh, natural wording: same meaning, different sentences."
+            : "Keep the original wording as much as possible; only tidy it up.",
+          language === "hindi"
+            ? "Write in simple Hindi (Devanagari script)."
+            : language === "english"
+              ? "Write in simple, natural English."
+              : "Write in Hinglish: Hindi written in Roman (English) letters, as people type on WhatsApp.",
+          hashtags
+            ? "At the end, on a new line, add 6 to 10 relevant hashtags (mix of Hindi and English words, no spaces inside a hashtag)."
+            : "Do not add hashtags.",
+          "Keep it ready to paste in WhatsApp or as a social media caption: short paragraphs, no headings, no markdown, no emojis unless the original has them.",
+          "Do not add facts that are not in the original. Output only the final text.",
+        ];
+        const out = clean(
+          await geminiText(
+            `Here is a transcript of a video. Prepare it for sharing.\n- ${rules.join("\n- ")}\n\nTRANSCRIPT:\n${text.slice(0, 60000)}`,
+            FAST_MODELS,
+          ),
+        );
+        await logActivity(me, "transcript_rewrite", { id, length, language, reword, hashtags });
+        return json({ text: out });
       }
 
       // ---------------- script -> video ----------------

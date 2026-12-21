@@ -204,6 +204,31 @@ async function findUserByPin(pin: string) {
   return null;
 }
 
+// Admin PIN: once the admin changes it in the app it is kept (hashed) in app_state;
+// until then the APP_PIN secret is used.
+async function isAdminPin(pin: string): Promise<boolean> {
+  const { data } = await db.from("app_state").select("key,value").in("key", ["admin_pin_salt", "admin_pin_hash"]);
+  const salt = data?.find((r) => r.key === "admin_pin_salt")?.value;
+  const hash = data?.find((r) => r.key === "admin_pin_hash")?.value;
+  if (salt && hash) return sameText(await sha256(salt + pin), hash);
+  const appPin = Deno.env.get("APP_PIN") ?? "";
+  return !!appPin && sameText(pin, appPin);
+}
+
+/** Why a PIN can't be used (null = fine). exceptUser: that user's own current PIN is allowed. */
+async function pinProblem(pin: string, exceptUser: string | null, forAdmin: boolean): Promise<string | null> {
+  if (!/^\d{6}$/.test(pin)) return "The PIN must be exactly 6 digits";
+  if (/^(\d)\1{5}$/.test(pin) || ["123456", "654321", "012345", "123123"].includes(pin))
+    return "This PIN is too easy to guess, choose another";
+  if (!forAdmin && (await isAdminPin(pin))) return "This PIN is already in use, choose another";
+  const { data } = await db.from("app_users").select("id,pin_salt,pin_hash");
+  for (const u of data ?? []) {
+    if (u.id !== exceptUser && sameText(await sha256(u.pin_salt + pin), u.pin_hash))
+      return "This PIN is already in use, choose another";
+  }
+  return null;
+}
+
 async function login(req: Request, pin: string) {
   const ipHash = await sha256("ip:" + clientIp(req));
   const since = new Date(Date.now() - 15 * 60 * 1000).toISOString();
@@ -216,10 +241,9 @@ async function login(req: Request, pin: string) {
   if ((count ?? 0) >= MAX_FAILS)
     return json({ error: "Too many wrong PINs. Please try again after 15 minutes." }, 429);
 
-  const appPin = Deno.env.get("APP_PIN") ?? "";
   let me: Me | null = null;
   if (/^\d{4,8}$/.test(pin)) {
-    if (appPin && sameText(pin, appPin)) {
+    if (await isAdminPin(pin)) {
       me = { isAdmin: true, userId: null, name: ADMIN_NAME };
     } else {
       const u = await findUserByPin(pin);
@@ -478,19 +502,9 @@ async function githubRunsThisMonth() {
 
 // ------------------------------------------------------------ admin --
 async function newUniquePin(): Promise<string> {
-  const appPin = Deno.env.get("APP_PIN") ?? "";
-  const { data } = await db.from("app_users").select("pin_salt,pin_hash");
   for (let i = 0; i < 50; i++) {
     const pin = randomPin();
-    if (pin === appPin || /^(\d)\1{5}$/.test(pin) || pin === "123456") continue;
-    let used = false;
-    for (const u of data ?? []) {
-      if (sameText(await sha256(u.pin_salt + pin), u.pin_hash)) {
-        used = true;
-        break;
-      }
-    }
-    if (!used) return pin;
+    if (!(await pinProblem(pin, null, false))) return pin;
   }
   throw new Error("Could not create a new PIN, please try again");
 }
@@ -526,7 +540,13 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
 
     case "admin_reset_pin": {
       if (!id) return json({ error: "id missing" }, 400);
-      const pin = await newUniquePin();
+      // the admin may type a PIN, or leave it empty for a random one
+      const wanted = String(body.pin ?? "").trim();
+      if (wanted) {
+        const problem = await pinProblem(wanted, id, false);
+        if (problem) return json({ error: problem }, 400);
+      }
+      const pin = wanted || (await newUniquePin());
       const salt = randomHex(16);
       const { data: u, error } = await db
         .from("app_users")
@@ -668,6 +688,46 @@ Deno.serve(async (req) => {
           quota: me.userId ? await quota(me.userId) : null,
           keep_hours: me.isAdmin ? null : USER_KEEP_HOURS,
         });
+
+      // anyone: change their own PIN (current PIN needed)
+      case "change_pin": {
+        const current = String(body.current ?? "");
+        const next = String(body.new ?? "");
+        let ok = false;
+        if (me.isAdmin) ok = await isAdminPin(current);
+        else {
+          const { data: u } = await db
+            .from("app_users")
+            .select("pin_salt,pin_hash")
+            .eq("id", me.userId)
+            .single();
+          ok = !!u && sameText(await sha256(u.pin_salt + current), u.pin_hash);
+        }
+        if (!ok) {
+          await new Promise((r) => setTimeout(r, 1000));
+          return json({ error: "The current PIN is wrong" }, 400);
+        }
+        if (next === current) return json({ error: "The new PIN is the same as the current one" }, 400);
+        const problem = await pinProblem(next, me.userId, me.isAdmin);
+        if (problem) return json({ error: problem }, 400);
+        const salt = randomHex(16);
+        const hash = await sha256(salt + next);
+        const myToken = await sha256(String(body.token));
+        if (me.isAdmin) {
+          const now = new Date().toISOString();
+          await db.from("app_state").upsert([
+            { key: "admin_pin_salt", value: salt, updated_at: now },
+            { key: "admin_pin_hash", value: hash, updated_at: now },
+          ]);
+          // log out the admin's other devices
+          await db.from("app_sessions").delete().eq("is_admin", true).neq("token_hash", myToken);
+        } else {
+          await db.from("app_users").update({ pin_salt: salt, pin_hash: hash }).eq("id", me.userId);
+          await db.from("app_sessions").delete().eq("user_id", me.userId).neq("token_hash", myToken);
+        }
+        await logActivity(me, "change_pin");
+        return json({ ok: true });
+      }
 
       case "logout": {
         await db.from("app_sessions").delete().eq("token_hash", await sha256(String(body.token)));

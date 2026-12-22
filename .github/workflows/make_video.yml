@@ -36,6 +36,25 @@ jobs:
       - name: Install Python packages
         run: pip install --quiet --upgrade -r requirements.txt
 
+      # for "Reel from a video": yt-dlp needs a JavaScript runtime and the cookies for YouTube / Instagram
+      - uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Write cookies (YouTube / Instagram)
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+          IG_COOKIES: ${{ secrets.IG_COOKIES }}
+        run: |
+          if [ -n "$YT_COOKIES" ]; then
+            printf '%s\n' "$YT_COOKIES" > "$RUNNER_TEMP/yt_cookies.txt"
+            echo "YT_COOKIES_FILE=$RUNNER_TEMP/yt_cookies.txt" >> "$GITHUB_ENV"
+          fi
+          if [ -n "$IG_COOKIES" ]; then
+            printf '%s\n' "$IG_COOKIES" > "$RUNNER_TEMP/ig_cookies.txt"
+            echo "IG_COOKIES_FILE=$RUNNER_TEMP/ig_cookies.txt" >> "$GITHUB_ENV"
+          fi
+
       - name: Make video
         env:
           VIDEO_ID: ${{ inputs.job_id }}

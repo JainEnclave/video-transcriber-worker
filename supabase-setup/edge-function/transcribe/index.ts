@@ -1155,6 +1155,9 @@ Deno.serve(async (req) => {
         } else if (kind === "scene_file") {
           bucket = "recordings";
           path = `${folder}scene-${crypto.randomUUID()}.${ext}`;
+        } else if (kind === "clip_file") {
+          bucket = "recordings";
+          path = `${folder}clip-${crypto.randomUUID()}.${ext}`;
         } else if (kind === "transcript_file") {
           bucket = "recordings";
           path = `${folder}tx-${crypto.randomUUID()}.${ext}`;
@@ -1248,6 +1251,77 @@ Deno.serve(async (req) => {
           quality: row.quality,
           words: wordCount(script),
         });
+        const err = await dispatch(jobId, "make_video.yml");
+        if (err) {
+          await db.from("videos").update({ status: "error", error: err }).eq("id", jobId);
+          return json({ error: err }, 502);
+        }
+        return json({ id: jobId });
+      }
+
+      // reel(s) cut out of a long or horizontal video: a link or the user's own file
+      case "create_clip": {
+        const raw = String(body.source ?? "").trim();
+        let source: string;
+        if (raw.startsWith("upload://")) {
+          const path = raw.slice("upload://recordings/".length);
+          const ok = raw.startsWith("upload://recordings/") && path.startsWith(`${ownerFolder(me)}clip-`) &&
+            !path.includes("..") && /^[\w./-]+$/.test(path);
+          if (!ok) return json({ error: "File not found, please upload again" }, 400);
+          source = raw;
+        } else {
+          let u: URL;
+          try {
+            u = new URL(raw);
+          } catch {
+            return json({ error: "Paste a valid video link" }, 400);
+          }
+          if (!/^https?:$/.test(u.protocol)) return json({ error: "Paste a valid video link" }, 400);
+          source = u.toString();
+        }
+        const mode = body.mode === "best" ? "best" : "part";
+        const maxLen = me.isAdmin ? Math.max(20, Math.min(90, Math.round(Number(body.max_len) || 60))) : 60;
+        const start = Math.max(0, Number(body.start) || 0);
+        const endRaw = body.end === null || body.end === undefined || body.end === "" ? null : Number(body.end);
+        if (mode === "part" && endRaw !== null) {
+          if (!(endRaw > start)) return json({ error: "'To' must be after 'From'" }, 400);
+          if (endRaw - start > maxLen + 1)
+            return json({ error: `A reel can be up to ${maxLen} seconds. Choose a shorter part.` }, 400);
+        }
+        const clip = {
+          source,
+          mode,
+          count: me.isAdmin ? Math.max(1, Math.min(5, Math.round(Number(body.count) || 1))) : 1,
+          start: mode === "part" ? start : null,
+          end: mode === "part" ? (endRaw ?? start + maxLen) : null,
+          max_len: maxLen,
+          layout: body.layout === "crop" ? "crop" : "blur",
+          captions: body.captions === true,
+        };
+        const jobId = crypto.randomUUID();
+        await takeQuota(me, "video", jobId);
+        const { error } = await db.from("videos").insert({
+          id: jobId,
+          user_id: me.userId,
+          title: String(body.title ?? "").trim().slice(0, 200) || null,
+          script: "",
+          voice: "clip",
+          format: "reel",
+          quality: me.isAdmin && Number(body.quality) === 1080 ? 1080 : 720,
+          subtitles: clip.captions,
+          caption_style: ["classic", "box", "bold", "minimal"].includes(String(body.caption_style))
+            ? String(body.caption_style)
+            : "classic",
+          highlight: body.highlight === true,
+          add_logo: body.add_logo === true,
+          end_text: String(body.end_text ?? "").trim().slice(0, 80) || null,
+          clip,
+        });
+        if (error) {
+          await giveBackQuota(jobId);
+          throw error;
+        }
+        await logActivity(me, "video_clip", { id: jobId, mode, count: clip.count, layout: clip.layout });
         const err = await dispatch(jobId, "make_video.yml");
         if (err) {
           await db.from("videos").update({ status: "error", error: err }).eq("id", jobId);

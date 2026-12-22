@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -166,14 +167,14 @@ def storage_remove(bucket, paths):
     )
 
 
-def save_thumb(video: Path, total: float):
+def save_thumb(video: Path, total: float, vid=None):
     """A small picture of the video (for the cards in 'My Videos'): videos/thumbs/<id>.jpg"""
     try:
         jpg = video.with_name("thumb.jpg")
         at = max(0.0, min(1.5, (total or 3) / 3))
         run(["ffmpeg", "-y", "-v", "error", "-ss", f"{at:.2f}", "-i", str(video), "-frames:v", "1",
              "-vf", "scale=360:-2", "-q:v", "6", str(jpg)])
-        storage_upload("videos", f"thumbs/{VIDEO_ID}.jpg", jpg, "image/jpeg")
+        storage_upload("videos", f"thumbs/{vid or VIDEO_ID}.jpg", jpg, "image/jpeg")
     except Exception as e:  # noqa: BLE001
         log("thumb skipped:", type(e).__name__)
 
@@ -1062,6 +1063,235 @@ def write_ass(caps, W, H, path: Path, style="classic", highlight=False, font=FON
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+# ------------------------------------------------------ video -> reel(s) --
+# job["clip"] = {"source": link or upload://recordings/<path>, "mode": "best"|"part", "count": 1-5,
+#                "start": s, "end": s, "layout": "blur"|"crop", "captions": bool}
+CLIP_PROMPT = """You are an expert short-video editor. This media is about {mins} minutes long.
+Pick the {n} best moments to post as separate short vertical reels.
+
+Each moment must:
+- be one complete, self-contained idea that is interesting on its own (a strong point, story, tip or punch line);
+- be {lo} to {hi} seconds long;
+- start at the beginning of a sentence and end at the end of a sentence;
+- not overlap with another moment.
+
+Return ONLY a JSON array, best moment first, like:
+[{{"start": "MM:SS", "end": "MM:SS", "title": "short catchy title in Hindi (Devanagari)"}}]"""
+
+
+def _ts(v):
+    if isinstance(v, (int, float)):
+        return float(v)
+    parts = [float(x) for x in str(v).strip().replace(",", ".").split(":")]
+    t = 0.0
+    for x in parts:
+        t = t * 60 + x
+    return t
+
+
+def clip_fetch(src, work: Path, height, start=None, end=None):
+    """The source video: a link (yt-dlp, only start..end if given) or the user's uploaded file."""
+    if T.is_upload(src):
+        dest = work / ("src" + (Path(src).suffix or ".mp4"))
+        T.storage_get(src, dest)
+        return dest
+    cmd = T.ytdlp_base(src) + ["-o", str(work / "src.%(ext)s"),
+                               "-f", (f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/bv*[height<={height}]+ba/"
+                                      f"b[height<={height}]/b"),
+                               "--merge-output-format", "mp4"]
+    if start is not None or end is not None:
+        cmd += ["--download-sections", f"*{float(start or 0):.2f}-{f'{float(end):.2f}' if end else 'inf'}",
+                "--force-keyframes-at-cuts"]
+    T.run(cmd + [src], timeout=3000)
+    got = [f for f in work.glob("src.*") if f.suffix in (".mp4", ".mkv", ".webm", ".mov")]
+    if not got:
+        raise RuntimeError("The video could not be downloaded")
+    return got[0]
+
+
+def _audio_part(src, work: Path, name, start=0.0, dur=None):
+    mp3 = work / f"{name}.mp3"
+    run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.2f}", "-i", src,
+         *(["-t", f"{dur:.2f}"] if dur else []), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", mp3])
+    return mp3
+
+
+def _ask_audio(mp3: Path, prompt, label):
+    f = T.gemini_upload(mp3, "audio/mpeg")
+    try:
+        return T.gemini_generate([{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}},
+                                  {"text": prompt}], label)
+    finally:
+        T.gemini_delete(f["name"])
+
+
+def find_moments(src, work: Path, total, n, lo, hi):
+    progress("Finding the best moments", 25)
+    mp3 = _audio_part(src, work, "all")
+    raw = _ask_audio(mp3, CLIP_PROMPT.format(mins=max(1, round(total / 60)), n=n, lo=lo, hi=hi), "[moments]")
+    items = parse_json(raw)
+    if isinstance(items, dict):
+        items = items.get("moments") or items.get("clips") or []
+    out = []
+    for it in items:
+        try:
+            a, b = _ts(it["start"]), _ts(it["end"])
+        except Exception:  # noqa: BLE001
+            continue
+        a = max(0.0, min(a, total - 3))
+        b = min(total, b, a + hi + 5)
+        if b - a < 8 or any(a < y and b > x for x, y, _ in out):
+            continue
+        out.append((a, b, str(it.get("title") or "").strip()[:120]))
+        if len(out) >= n:
+            break
+    if not out:
+        raise RuntimeError("Gemini did not find good moments in this video")
+    log(f"moments: {[(round(a), round(b)) for a, b, _ in out]}")
+    return out
+
+
+def clip_captions(src, work: Path, i, a, dur):
+    mp3 = _audio_part(src, work, f"c{i}", a, dur)
+    prompt = T.SRT_PROMPT.replace("{music_rule}", "5. Ignore background music.")
+    cues = T.parse_cues(_ask_audio(mp3, prompt, f"[captions {i + 1}]"), 0)
+    caps = []
+    for st, en, words in cues:
+        if st >= dur:
+            continue
+        ws = words.split()
+        # long cues -> shorter lines of up to 5 words
+        step = max(1, -(-len(ws) // 5))
+        k = -(-len(ws) // step)
+        for j in range(step):
+            part = ws[j * k:(j + 1) * k]
+            if part:
+                t0 = st + (en - st) * j / step
+                caps.append((t0, min(dur, st + (en - st) * (j + 1) / step), " ".join(part)))
+    return caps
+
+
+def render_reel(src, a, dur, W, H, layout, subs, logo, out: Path, is_user):
+    core = (f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}" if layout == "crop" else
+            f"split[a][b];[a]scale={W // 4}:{H // 4}:force_original_aspect_ratio=increase,crop={W // 4}:{H // 4},"
+            f"boxblur=10:2,scale={W}:{H}[bg];[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2")
+    fc = f"[0:v]{core},fps={FPS},format=yuv420p[v0];"
+    last = "v0"
+    if subs:
+        fc += f"[{last}]ass={subs}[v1];"
+        last = "v1"
+    inputs = ["-ss", f"{a:.2f}", "-t", f"{dur:.2f}", "-i", str(src)]
+    if logo:
+        lw = int(W * 0.18)
+        inputs += ["-i", str(logo)]
+        fc += (f"[1:v]scale={lw}:-2,format=rgba,colorchannelmixer=aa=0.85[lg];"
+               f"[{last}][lg]overlay=W-w-{int(W * 0.04)}:{int(W * 0.04)}[v2];")
+        last = "v2"
+    run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", fc.rstrip(";"),
+         "-map", f"[{last}]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast",
+         "-crf", "26" if is_user else "22", "-c:a", "aac", "-b:a", "128k", "-ar", "44100",
+         "-movflags", "+faststart", out], timeout=3600)
+
+
+def sb_insert_video(row):
+    r = requests.post(f"{SUPABASE_URL}/rest/v1/videos",
+                      headers=sb_headers({"Content-Type": "application/json", "Prefer": "return=minimal"}),
+                      data=json.dumps(row), timeout=30)
+    r.raise_for_status()
+
+
+def clip_main(job):
+    c = job.get("clip") or {}
+    src_url = c.get("source") or ""
+    T.mask(src_url)
+    is_user = bool(job.get("user_id"))
+    q = int(job["quality"])
+    W, H = (1080, 1920) if q >= 1080 else (720, 1280)
+    mode = "best" if c.get("mode") == "best" else "part"
+    n = 1 if is_user else max(1, min(5, int(c.get("count") or 1)))
+    hi = 60 if is_user else max(20, min(90, int(c.get("max_len") or 60)))
+    log(f"Clip {VIDEO_ID}: mode={mode} count={n} layout={c.get('layout')} captions={c.get('captions')}")
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        progress("Getting the video", 8)
+        if mode == "part":
+            a0 = float(c.get("start") or 0)
+            b0 = c.get("end")
+            b0 = float(b0) if b0 not in (None, "") else None
+            if b0 is None:
+                b0 = a0 + hi
+            src = clip_fetch(src_url, work, 1080 if q >= 1080 else 720,
+                             None if T.is_upload(src_url) else a0, None if T.is_upload(src_url) else b0)
+            total = media_duration(src)
+            if T.is_upload(src_url):
+                moments = [(min(a0, max(0, total - 1)), min(total, b0), "")]
+            else:
+                moments = [(0.0, total, "")]  # yt-dlp already cut start..end
+            a, b, _ = moments[0]
+            if b - a > hi + 1:
+                moments = [(a, a + hi, "")]
+        else:
+            src = clip_fetch(src_url, work, 1080 if q >= 1080 else 720)
+            total = media_duration(src)
+            if total > (30 if is_user else 120) * 60:
+                raise RuntimeError(f"The video is {total / 60:.0f} minutes long; up to "
+                                   f"{30 if is_user else 120} minutes is allowed for 'best moments'")
+            if total < 25:
+                raise RuntimeError("The video is too short to find moments in it")
+            moments = find_moments(src, work, total, n, min(20, hi), hi)
+
+        logo = get_logo(job, work)
+        style = job.get("caption_style") or "classic"
+        done = 0
+        for i, (a, b, title) in enumerate(moments):
+            dur = max(1.0, b - a)
+            base_pct = 35 + int(55 * i / len(moments))
+            subs = None
+            if c.get("captions"):
+                progress(f"Captions for reel {i + 1} of {len(moments)}", base_pct)
+                try:
+                    caps = clip_captions(src, work, i, a, dur)
+                    if caps:
+                        subs = work / f"s{i}.ass"
+                        write_ass(caps, W, H, subs, style=style, highlight=bool(job.get("highlight")),
+                                  end_text=(job.get("end_text") or "").strip() or None, total=dur)
+                except Exception as e:  # noqa: BLE001
+                    log("captions skipped:", type(e).__name__, str(e)[:200])
+            elif (job.get("end_text") or "").strip():
+                subs = work / f"s{i}.ass"
+                write_ass([], W, H, subs, end_text=job["end_text"].strip(), total=dur)
+            progress(f"Making reel {i + 1} of {len(moments)}", base_pct + 5)
+            out = work / f"reel{i}.mp4"
+            render_reel(src, a, dur, W, H, c.get("layout") or "blur", subs, logo, out, is_user)
+            size = out.stat().st_size
+            vid = VIDEO_ID if i == 0 else str(uuid.uuid4())
+            save_thumb(out, dur, vid)
+            if size <= SUPABASE_MAX:
+                path = f"{vid}.mp4"
+                storage_upload("videos", path, out, "video/mp4")
+                storage, video_path = "supabase", path
+            else:
+                storage, video_path = "github", gh_release_upload(out, title or job.get("title"))
+            name = title or job.get("title") or "Reel from a video"
+            if len(moments) > 1:
+                name = f"{name} ({i + 1}/{len(moments)})" if not title else title
+            fields = dict(status="done", progress=None, progress_pct=100, error=None, storage=storage,
+                          video_path=video_path, size_bytes=size, duration_sec=round(dur, 1), title=name[:300])
+            if i == 0:
+                sb_update(**fields)
+            else:
+                sb_insert_video({"id": vid, "user_id": job.get("user_id"), "format": "reel", "quality": q,
+                                 "voice": "clip", "subtitles": bool(c.get("captions")), "clip": c,
+                                 "caption_style": style, "script": "", **fields})
+            done += 1
+        if T.is_upload(src_url):
+            T.storage_delete(src_url)
+    log("DONE", done)
+    _notify("Reels ready" if done > 1 else "Reel ready",
+            f"{done} reels are ready." if done > 1 else (job.get("title") or "Your reel is ready.")[:120])
+
+
 # ------------------------------------------------------------------ main --
 def remake(job):
     """Re-make a finished video with some scenes changed. Voice, music and subtitles stay the same.
@@ -1196,6 +1426,10 @@ def main():
                       error="Re-make failed, the old video is kept: " + msg[-200:])
             _notify("Re-make failed", "The old video is kept. Open the app to try again.")
         return
+    if job.get("clip"):
+        _owner["user_id"] = job.get("user_id")
+        sb_update(status="processing", error=None, progress="Starting", progress_pct=2)
+        return clip_main(job)
     log(f"Video {VIDEO_ID}: format={job['format']} quality={job['quality']} voice={job['voice']} "
         f"ai_images={job['ai_images']} subtitles={job['subtitles']} non_commercial={job['non_commercial']}")
     _owner["user_id"] = job.get("user_id")

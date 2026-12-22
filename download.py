@@ -84,6 +84,39 @@ def fetch(url, kind, height, work: Path, audio_kbps, start=None, end=None):
     return files[0], info
 
 
+def fetch_saved(url, kind, work: Path, is_user, start=None, end=None):
+    """saved://videos/<id> or saved://downloads/<id>: a part of a file already made in the app."""
+    table, row_id = url[len("saved://"):].split("/", 1)
+    rows = M.sb_select(table, {"id": f"eq.{row_id}", "select": "*"})
+    if not rows or rows[0].get("status") != "done":
+        raise RuntimeError("The original file was not found (it may have been deleted or expired).")
+    row = rows[0]
+    path = row.get("video_path") if table == "videos" else row.get("file_path")
+    if not path:
+        raise RuntimeError("The original file was not found (it may have been deleted or expired).")
+    ext = Path(path.split("?")[0]).suffix or ".mp4"
+    src = work / f"orig{ext}"
+    progress("Getting the file", 20)
+    if row.get("storage") == "github":
+        M.gh_release_download_by_url(path, src)
+    else:
+        M.storage_download("videos" if table == "videos" else "downloads", path, src)
+    total = M.media_duration(src)
+    a = max(0.0, float(start or 0))
+    b = min(total, float(end)) if end is not None else total
+    if b - a < 0.5:
+        raise RuntimeError(f"The file is only {total:.0f} seconds long. Check the From / To times.")
+    progress("Cutting the part", 50)
+    audio = kind == "audio" or ext == ".mp3"
+    out = work / ("part.mp3" if audio else "part.mp4")
+    codec = (["-vn", "-c:a", "libmp3lame", "-b:a", "192k"] if audio else
+             ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23" if is_user else "20",
+              "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"])
+    M.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.2f}", "-i", src, "-t", f"{b - a:.2f}", *codec, out],
+          timeout=3000)
+    return out, {"title": row.get("title")}
+
+
 def friendly(msg, platform):
     m = msg.lower()
     if "48 mb" in m or "not found" in m:
@@ -109,7 +142,11 @@ def main():
         work = Path(td)
         heights = [720, 480, 360] if is_user else [1080]
         src, info = None, {}
-        for h in heights:
+        saved = url.startswith("saved://")
+        for h in (heights[:1] if saved else heights):
+            if saved:
+                src, info = fetch_saved(url, kind, work, is_user, job.get("start_sec"), job.get("end_sec"))
+                break
             progress("Downloading" if h == heights[0] else f"File is large, trying again at {h}p",
                      20 if h == heights[0] else 50)
             src, info = fetch(url, kind, h, work, 128 if is_user else 192,
@@ -120,9 +157,11 @@ def main():
                 break
         size = src.stat().st_size
         if is_user and size > MAX_SUPABASE:
-            raise RuntimeError("File is larger than 48 MB. Choose a shorter video or take audio only.")
+            raise RuntimeError("File is larger than 48 MB. Choose a shorter part or take audio only.")
 
         title = (info.get("title") or "").strip() or None
+        if saved and title and not title.startswith("(Part)"):
+            title = f"(Part) {title}"
         if title:
             T.mask(title)
         dur = M.media_duration(src) if (job.get("start_sec") is not None or job.get("end_sec") is not None) \

@@ -581,26 +581,34 @@ Rules:
 {music_rule}
 If there is no speech at all, output nothing."""
 
-_T = r"(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:[.,]\d+)?)"
-CUE_RE = re.compile(r"^\s*\[?\s*" + _T + r"\s*(?:-->|->|–|-)\s*" + _T + r"\s*\]?\s*[:\-]?\s*(.+?)\s*$")
 
 
 def _secs(h, m, s):
-    return int(h or 0) * 3600 + int(m) * 60 + float(s.replace(",", "."))
+    return int(h or 0) * 3600 + int(m) * 60 + float(str(s).replace(",", "."))
+
+
+_TS = re.compile(r"(?<![\d:])(?:(\d{1,2}):)?(\d{1,2}):(\d{1,2}(?:[.,]\d{1,3})?)(?![\d])")
 
 
 def parse_cues(text, offset):
-    cues = []
-    for line in clean(text).splitlines():
-        m = CUE_RE.match(line)
-        if not m:
+    """Subtitle lines from Gemini, in whatever shape it chose:
+    "[00:01.2 --> 00:03.5] text", "00:01 - 00:03 text", or real SRT blocks
+    (number line, "00:00:01,200 --> 00:00:03,500", text on the next lines)."""
+    cues, cur = [], None
+    for raw in clean(text).replace("\r", "").splitlines():
+        line = raw.strip().strip("`").strip()
+        if not line or re.fullmatch(r"\d{1,5}", line):
             continue
-        a = _secs(m.group(1), m.group(2), m.group(3)) + offset
-        b = _secs(m.group(4), m.group(5), m.group(6)) + offset
-        words = m.group(7).strip().strip('"')
-        if words:
-            cues.append([a, max(b, a + 0.6), words])
-    return cues
+        stamps = list(_TS.finditer(line))
+        if len(stamps) >= 2 and stamps[0].start() <= 3:
+            a = _secs(*stamps[0].groups())
+            b = _secs(*stamps[1].groups())
+            words = line[stamps[1].end():].strip(" ]:-–>|\t\"").strip()
+            cur = [a + offset, max(b, a + 0.6) + offset, words]
+            cues.append(cur)
+        elif cur is not None and not line.startswith(("```", "#")):
+            cur[2] = (cur[2] + " " + line).strip() if cur[2] else line
+    return [c for c in cues if c[2]]
 
 
 def _stamp(t):
@@ -611,7 +619,29 @@ def _stamp(t):
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
+def split_long(cues, max_words=9, max_secs=5.5):
+    """A cue that is too long to read is cut into parts, timed by their length."""
+    out = []
+    for a, b, words in cues:
+        ws = words.split()
+        parts = max(-(-len(ws) // max_words), int((b - a) // max_secs) + (1 if (b - a) % max_secs > 1 else 0), 1)
+        parts = min(parts, len(ws))
+        if parts <= 1:
+            out.append([a, b, words])
+            continue
+        size = -(-len(ws) // parts)
+        chunks = [" ".join(ws[k:k + size]) for k in range(0, len(ws), size)]
+        weights = [len(c) + 2 for c in chunks]
+        total, t = sum(weights), a
+        for c, w in zip(chunks, weights):
+            d = (b - a) * w / total
+            out.append([t, t + d, c])
+            t += d
+    return out
+
+
 def build_srt(cues):
+    cues = split_long(cues)
     cues.sort(key=lambda c: c[0])
     out = []
     for i, (a, b, words) in enumerate(cues):
@@ -620,6 +650,18 @@ def build_srt(cues):
         b = max(b, a + 0.5)
         out.append(f"{len(out) + 1}\n{_stamp(a)} --> {_stamp(b)}\n{words}\n")
     return "\n".join(out)
+
+
+STRICT = """
+
+IMPORTANT: one subtitle per line, the times and the text on the SAME line, like:
+[00:00.0 --> 00:03.2] पहली पंक्ति
+[00:03.2 --> 00:06.0] दूसरी पंक्ति"""
+
+
+def duration_hint(pieces):
+    """rough length of the media: the start of the last piece + one chunk"""
+    return (pieces[-1][0] + 1) if pieces and pieces[-1][0] else 0
 
 
 def srt_main():
@@ -648,6 +690,21 @@ def srt_main():
             pieces = transcribe_by_download(url, prompt, pieces=True)
         cues = [c for off, text in pieces for c in parse_cues(text, off)]
         log(f"{len(cues)} subtitles")
+        span = max((c[1] for c in cues), default=0)
+        if len(cues) < 3 or (duration_hint(pieces) and span < 0.5 * duration_hint(pieces)):
+            # the answer was not in a shape we could read; once more, asking for plain lines
+            log("subtitles look incomplete, asking again")
+            if platform == "youtube":
+                try:
+                    pieces2 = transcribe_youtube_link(url, duration, prompt + STRICT, pieces=True)
+                except Exception:  # noqa: BLE001
+                    pieces2 = transcribe_by_download(url, prompt + STRICT, pieces=True)
+            else:
+                pieces2 = transcribe_by_download(url, prompt + STRICT, pieces=True)
+            cues2 = [c for off, text in pieces2 for c in parse_cues(text, off)]
+            log(f"{len(cues2)} subtitles on the second try")
+            if len(cues2) > len(cues):
+                cues = cues2
         if not cues:
             raise RuntimeError("No speech with timings was found for the SRT.")
         sb_update(srt=build_srt(cues), srt_status="done")

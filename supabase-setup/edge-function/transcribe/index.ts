@@ -494,6 +494,8 @@ function userCutoff() {
   return new Date(Date.now() - USER_KEEP_HOURS * 3600 * 1000).toISOString();
 }
 
+const LOGO_POSITIONS = ["top_right", "top_left", "bottom_right", "bottom_left", "center", "moving"];
+
 async function ownedRow(table: "transcripts" | "videos" | "downloads", id: string, me: Me, cols = "*") {
   if (!id) throw new HttpError(400, "id missing");
   // deno-lint-ignore no-explicit-any
@@ -1236,6 +1238,7 @@ Deno.serve(async (req) => {
           voice_speed: Math.max(-30, Math.min(30, Math.round(Number(body.voice_speed) || 0))),
           language: VIDEO_LANGS.includes(String(body.language)) ? String(body.language) : "hindi",
           add_logo: body.add_logo === true,
+          logo_pos: LOGO_POSITIONS.includes(String(body.logo_pos)) ? String(body.logo_pos) : "top_right",
           end_text: String(body.end_text ?? "").trim().slice(0, 80) || null,
           source_transcript_id: typeof body.source_transcript_id === "string" ? body.source_transcript_id : null,
         };
@@ -1314,6 +1317,7 @@ Deno.serve(async (req) => {
             : "classic",
           highlight: body.highlight === true,
           add_logo: body.add_logo === true,
+          logo_pos: LOGO_POSITIONS.includes(String(body.logo_pos)) ? String(body.logo_pos) : "top_right",
           end_text: String(body.end_text ?? "").trim().slice(0, 80) || null,
           clip,
         });
@@ -1532,6 +1536,41 @@ Deno.serve(async (req) => {
           throw error;
         }
         await logActivity(me, "download_submit", { id: jobId, platform: detectPlatform(u), url: u.toString(), kind });
+        const err = await dispatch(jobId, "download.yml");
+        if (err) {
+          await db.from("downloads").update({ status: "error", error: err }).eq("id", jobId);
+          return json({ error: err }, 502);
+        }
+        return json({ id: jobId });
+      }
+
+      // only a part (From–To) of a video made in the app, or of a finished download
+      case "save_part": {
+        const fromVideo = body.source === "video";
+        const table = fromVideo ? "videos" : "downloads";
+        const row = await ownedRow(table, id, me, fromVideo ? "id,status,title" : "id,status,title,kind");
+        if (row.status !== "done") throw new HttpError(400, "The file is not ready (or has expired).");
+        const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
+        const start = num(body.start);
+        const end = num(body.end);
+        if ((start !== null && !(start >= 0)) || (end !== null && !(end > 0)))
+          return json({ error: "Enter the times like 1:30" }, 400);
+        if (start === null && end === null) return json({ error: "Enter From and / or To" }, 400);
+        if (start !== null && end !== null && end <= start)
+          return json({ error: "The end time must be after the start time" }, 400);
+        const jobId = crypto.randomUUID();
+        const { error } = await db.from("downloads").insert({
+          id: jobId,
+          user_id: me.userId,
+          url: `saved://${table}/${id}`,
+          platform: "other",
+          kind: fromVideo ? "video" : row.kind === "audio" ? "audio" : "video",
+          start_sec: start,
+          end_sec: end,
+          title: row.title ? `(Part) ${String(row.title)}`.slice(0, 300) : "(Part)",
+        });
+        if (error) throw error;
+        await logActivity(me, "save_part", { id: jobId, from: table, source_id: id, start, end });
         const err = await dispatch(jobId, "download.yml");
         if (err) {
           await db.from("downloads").update({ status: "error", error: err }).eq("id", jobId);

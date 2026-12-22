@@ -214,6 +214,24 @@ def gh_release_upload(src: Path, title, name="video.mp4", mime="video/mp4", job_
     return a.json()["browser_download_url"]
 
 
+def gh_release_download_by_url(url, dest: Path):
+    """Fetch a file that was put in a release of the private media repo."""
+    m = re.search(r"/releases/download/([^/]+)/([^/?#]+)", url or "")
+    if not m:
+        raise RuntimeError("file link not understood")
+    r = gh("GET", f"https://api.github.com/repos/{GH_REPO}/releases/tags/{m.group(1)}")
+    r.raise_for_status()
+    asset = next((x for x in r.json().get("assets", []) if x["name"] == m.group(2)), None)
+    if not asset:
+        raise RuntimeError("file not found on GitHub (it may have been deleted)")
+    with gh("GET", asset["url"], headers={"Accept": "application/octet-stream"}, stream=True, timeout=1800) as d:
+        d.raise_for_status()
+        with open(dest, "wb") as fh:
+            for chunk in d.iter_content(1 << 20):
+                fh.write(chunk)
+    return dest
+
+
 def gh_release_delete_by_url(url):
     m = re.search(r"/releases/download/([^/]+)/", url or "")
     if not m:
@@ -562,6 +580,34 @@ def tts_ai(text, voice, out_path, rate="+0%"):
 
 
 
+def spoken_whole(text, voice, out_path, rate, idx=0):
+    """Microsoft's voice sometimes comes back cut short when it is busy, and then words go missing
+    in the video. Check every sentence: each word should have been spoken and the audio should
+    last until the last word ends. If not, ask again (up to 4 times) and keep the most complete one."""
+    n_words = len(text.split())
+    best = None
+    for attempt in range(4):
+        words = tts_ai(text, voice, out_path, rate)
+        try:
+            dur = media_duration(out_path)
+        except Exception:  # noqa: BLE001
+            dur = 0.0
+        spoken = len(words)
+        ends_ok = not words or dur + 0.15 >= words[-1][1]
+        long_enough = dur >= 0.18 * n_words
+        complete = (spoken >= n_words * 0.85 or not words) and ends_ok and long_enough
+        score = (spoken if words else n_words) + (dur / 100.0)
+        if best is None or score > best[0]:
+            best = (score, words, out_path.read_bytes())
+        if complete:
+            return words
+        log(f"sentence {idx + 1}: voice came back incomplete ({spoken}/{n_words} words, {dur:.1f}s); "
+            f"asking again ({attempt + 1})")
+        time.sleep(2 + 2 * attempt)
+    out_path.write_bytes(best[2])
+    return best[1]
+
+
 # ------------------------------------------------- sentence-exact timing --
 PHRASE_SPLIT = re.compile(r"(?<=[,،;:।॥۔!?\.])\s+")
 
@@ -865,7 +911,31 @@ def get_logo(job, work):
         return None
 
 
-def final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=None, W=None):
+LOGO_POSITIONS = ("top_right", "top_left", "bottom_right", "bottom_left", "center", "moving")
+
+
+def logo_overlay(pos, W, bottom_gap=0.04):
+    """overlay x:y for the logo. 'moving' floats slowly around the picture and bounces off the edges."""
+    m = int(W * 0.04)
+    pos = pos if pos in LOGO_POSITIONS else "top_right"
+    if pos == "top_left":
+        return f"overlay={m}:{m}"
+    if pos == "bottom_left":
+        return f"overlay={m}:H-h-{int(W * bottom_gap) + m}"
+    if pos == "bottom_right":
+        return f"overlay=W-w-{m}:H-h-{int(W * bottom_gap) + m}"
+    if pos == "center":
+        return "overlay=(W-w)/2:(H-h)/2"
+    if pos == "moving":
+        # x and y run back and forth at different speeds -> a slow, never-repeating float
+        sx, sy = max(30, W // 18), max(24, W // 24)
+        return (f"overlay=x='{m}+abs(mod(t*{sx},2*(W-w-{2 * m}))-(W-w-{2 * m}))'"
+                f":y='{m}+abs(mod(t*{sy},2*(H-h-{2 * m}))-(H-h-{2 * m}))':eval=frame")
+    return f"overlay=W-w-{m}:{m}"
+
+
+def final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=None, W=None,
+              logo_pos="top_right"):
     """Pictures + narration + soft music (+ burnt-in subtitles, + logo in the corner) -> the final mp4."""
     vf = f"ass={subs}" if subs else "null"
     logo_in, logo_fc = [], ""
@@ -873,7 +943,7 @@ def final_mix(silent, narration, music, subs, total, vertical, is_user, out, log
         lw = int(W * (0.18 if vertical else 0.12)) // 2 * 2
         logo_in = ["-i", str(logo)]
         logo_fc = (f"[3:v]scale={lw}:-2,format=rgba,colorchannelmixer=aa=0.85[lg];"
-                   f"[vs][lg]overlay=W-w-{int(W * 0.04)}:{int(W * 0.04)}[v];")
+                   f"[vs][lg]{logo_overlay(logo_pos, W)}[v];")
     crf = "23" if vertical else "26"
     # users' reels are kept small (about 5 MB for 60 s) to save Supabase download quota
     rate = ["-maxrate", "520k", "-bufsize", "1040k"] if is_user else []
@@ -1171,7 +1241,7 @@ def clip_captions(src, work: Path, i, a, dur):
     return caps
 
 
-def render_reel(src, a, dur, W, H, layout, subs, logo, out: Path, is_user):
+def render_reel(src, a, dur, W, H, layout, subs, logo, out: Path, is_user, logo_pos="top_right"):
     core = (f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H}" if layout == "crop" else
             f"split[a][b];[a]scale={W // 4}:{H // 4}:force_original_aspect_ratio=increase,crop={W // 4}:{H // 4},"
             f"boxblur=10:2,scale={W}:{H}[bg];[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
@@ -1186,7 +1256,7 @@ def render_reel(src, a, dur, W, H, layout, subs, logo, out: Path, is_user):
         lw = int(W * 0.18)
         inputs += ["-i", str(logo)]
         fc += (f"[1:v]scale={lw}:-2,format=rgba,colorchannelmixer=aa=0.85[lg];"
-               f"[{last}][lg]overlay=W-w-{int(W * 0.04)}:{int(W * 0.04)}[v2];")
+               f"[{last}][lg]{logo_overlay(logo_pos, W)}[v2];")
         last = "v2"
     run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", fc.rstrip(";"),
          "-map", f"[{last}]", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "veryfast",
@@ -1263,7 +1333,8 @@ def clip_main(job):
                 write_ass([], W, H, subs, end_text=job["end_text"].strip(), total=dur)
             progress(f"Making reel {i + 1} of {len(moments)}", base_pct + 5)
             out = work / f"reel{i}.mp4"
-            render_reel(src, a, dur, W, H, c.get("layout") or "blur", subs, logo, out, is_user)
+            render_reel(src, a, dur, W, H, c.get("layout") or "blur", subs, logo, out, is_user,
+                        job.get("logo_pos") or "top_right")
             size = out.stat().st_size
             vid = VIDEO_ID if i == 0 else str(uuid.uuid4())
             save_thumb(out, dur, vid)
@@ -1390,7 +1461,8 @@ def remake(job):
 
         progress("Making the final video", 85)
         out = work / "final.mp4"
-        final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=get_logo(job, work), W=W)
+        final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=get_logo(job, work), W=W,
+                  logo_pos=job.get("logo_pos") or "top_right")
         size = out.stat().st_size
         progress("Saving the video", 96)
         save_thumb(out, sum(sc["dur"] for sc in scenes))
@@ -1498,7 +1570,7 @@ def main():
                 t = sentences[i]
                 raw = work / f"a{i:04d}.{'mp3' if sample is None else 'wav'}"
                 if sample is None:
-                    words = tts_ai(t, voice_name(job), raw, speech_rate(job))
+                    words = spoken_whole(t, voice_name(job), raw, speech_rate(job), i)
                 else:
                     words = tts_clone(t, sample, raw)
                 w = work / f"a{i:04d}_t.wav"
@@ -1510,7 +1582,7 @@ def main():
                 return w, words
 
             progress(f"Making the voice (0/{len(sentences)})", 5)
-            workers = 1 if sample is not None else 4
+            workers = 1 if sample is not None else 3
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 spoken = list(ex.map(speak, range(len(sentences))))
             sent_wavs = [x[0] for x in spoken]
@@ -1642,7 +1714,7 @@ def main():
         out = work / "final.mp4"
         logo = get_logo(job, work)
         final_mix(silent, narration, music, subs if has_subs else None, total, vertical, is_user, out,
-                  logo=logo, W=W)
+                  logo=logo, W=W, logo_pos=job.get("logo_pos") or "top_right")
 
         try:
             save_edit_kit(job, work, texts, starts_of(scene_durs), scene_durs, visuals, plans,

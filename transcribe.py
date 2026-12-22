@@ -56,8 +56,13 @@ Rules:
 1. Output only in Hindi, written in Devanagari script.
 2. If the speaker speaks Hindi, write exactly what is said. Keep English words that the speaker mixes in (Hinglish) as spoken, written in Devanagari (for example: "मार्केट", "क्वालिटी").
 3. If the speaker speaks English or any other language, translate it faithfully into natural, simple Hindi. Do not shorten.
-4. Do not summarize, do not skip anything, do not add your own words, headings, timestamps, speaker names or notes.
-5. Start a new paragraph when the topic or speaker changes.
+4. Do not summarize, do not skip anything, do not add your own words, headings, timestamps or notes.
+5. Layout - first decide: is this ONE person speaking, or a CONVERSATION of two or more people (interview, podcast, talk show, call, discussion)?
+   a) ONE person: write it as clean prose with proper punctuation (। ? ! ,). Start a new paragraph (one blank line) whenever the topic or idea changes, so that no paragraph is longer than about 5-6 lines. No speaker names.
+   b) CONVERSATION: write it like a script. Every time the speaker changes, start a new paragraph with the speaker's label and a colon, then what they say, for example:
+      पुरुष 1: ...
+      स्त्री 1: ...
+      The label is the person's real name ONLY if the media clearly says it (they introduce themselves, or someone calls them by name, or it is written on screen); otherwise use पुरुष 1, पुरुष 2 ... for men and स्त्री 1, स्त्री 2 ... for women (judge by voice). Keep exactly the same label for the same person all the way through. Leave one blank line between turns. A long turn may be split into paragraphs without repeating the label.
 6. Write numbers as digits (for example 250, 10%).
 7. If some words are not clear, write [अस्पष्ट] at that place.
 {music_rule}

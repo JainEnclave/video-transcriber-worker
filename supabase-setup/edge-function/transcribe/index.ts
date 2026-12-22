@@ -1000,6 +1000,7 @@ Deno.serve(async (req) => {
             ? "At the end, on a new line, add 6 to 10 relevant hashtags (mix of Hindi and English words, no spaces inside a hashtag)."
             : "Do not add hashtags.",
           "Keep it ready to paste in WhatsApp or as a social media caption: short paragraphs, no headings, no markdown, no emojis unless the original has them.",
+          "If it is a conversation with speaker labels at the start of lines (like 'पुरुष 1:' or a name and a colon), keep it as a conversation: every turn on a new paragraph starting with the same label (translate the words पुरुष / स्त्री into the chosen language, keep real names).",
           "Do not add facts that are not in the original. Output only the final text.",
         ];
         const out = clean(

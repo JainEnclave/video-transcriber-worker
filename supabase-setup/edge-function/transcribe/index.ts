@@ -494,6 +494,22 @@ function userCutoff() {
   return new Date(Date.now() - USER_KEEP_HOURS * 3600 * 1000).toISOString();
 }
 
+/** A short file name: the first few words of the title (no hashtags or signs) + 4 letters of the id. */
+function shortName(title: string | null | undefined, fallback: string, id: string) {
+  const words = String(title ?? "")
+    .replace(/^\((Part|Subtitles)\)\s*/i, (m) => m.slice(1, -2).trim() + " ")
+    .replace(/#\S+/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N} ]+/gu, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 4)
+    .join(" ")
+    .slice(0, 30)
+    .trim();
+  return `${words || fallback}-${id.slice(0, 4)}`;
+}
+
 const LOGO_POSITIONS = ["top_right", "top_left", "bottom_right", "bottom_left", "center", "moving"];
 
 async function ownedRow(table: "transcripts" | "videos" | "downloads", id: string, me: Me, cols = "*") {
@@ -1397,7 +1413,7 @@ Deno.serve(async (req) => {
         if (v.status !== "done" || !v.video_path) return json({ error: "Video is not available" }, 400);
         await logActivity(me, "video_download", { id, title: v.title, size: v.size_bytes ?? 0 });
         if (v.storage === "github") return json({ url: v.video_path, needs_github_login: true });
-        const name = (v.title || "video").replace(/[^\p{L}\p{N} _-]/gu, "").slice(0, 60) || "video";
+        const name = shortName(v.title, "video", id);
         const { data: s, error: e2 } = await db.storage
           .from("videos")
           .createSignedUrl(v.video_path, 3600, { download: `${name}.mp4` });
@@ -1634,7 +1650,7 @@ Deno.serve(async (req) => {
         await logActivity(me, "download_file", { id, title: d.title, size: d.size_bytes ?? 0 });
         if (d.storage === "github") return json({ url: d.file_path, needs_github_login: true });
         const ext = d.file_path.split(".").pop() || (d.kind === "audio" ? "mp3" : "mp4");
-        const name = (d.title || "download").replace(/[^\p{L}\p{N} _-]/gu, "").slice(0, 60) || "download";
+        const name = shortName(d.title, d.kind === "audio" ? "audio" : "video", id);
         const { data: s, error: e2 } = await db.storage
           .from("downloads")
           .createSignedUrl(d.file_path, 3600, { download: `${name}.${ext}` });

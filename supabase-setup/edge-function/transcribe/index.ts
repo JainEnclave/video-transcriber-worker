@@ -197,6 +197,21 @@ const clean = (t: string) => t.replace(/^```[a-z]*\s*|\s*```$/g, "").trim();
 
 const VOICES = ["ai_male", "ai_female", "own_recording", "own_clone"];
 
+// languages a video can be made in (the worker has a Microsoft voice and a font for each)
+const LANG_NAMES: Record<string, string> = {
+  hindi: "simple, natural Hindi (Devanagari script)",
+  english: "simple, natural English",
+  marathi: "simple, natural Marathi (Devanagari script)",
+  gujarati: "simple, natural Gujarati (Gujarati script)",
+  bengali: "simple, natural Bengali (Bengali script)",
+  tamil: "simple, natural Tamil (Tamil script)",
+  telugu: "simple, natural Telugu (Telugu script)",
+  kannada: "simple, natural Kannada (Kannada script)",
+  malayalam: "simple, natural Malayalam (Malayalam script)",
+  urdu: "simple, natural Urdu (Urdu script)",
+};
+const VIDEO_LANGS = Object.keys(LANG_NAMES);
+
 // ------------------------------------------------------------ session --
 type Me = { isAdmin: boolean; userId: string | null; name: string };
 
@@ -926,7 +941,7 @@ Deno.serve(async (req) => {
           : String(body.text ?? "").trim().slice(0, 60000);
         if (!text) throw new HttpError(400, "The transcript is empty");
         const length = ["short", "same", "long"].includes(String(body.length)) ? String(body.length) : "same";
-        const language = ["hindi", "english", "hinglish"].includes(String(body.language))
+        const language = [...VIDEO_LANGS, "hinglish"].includes(String(body.language))
           ? String(body.language)
           : "hindi";
         const reword = body.reword === true;
@@ -940,11 +955,9 @@ Deno.serve(async (req) => {
           reword
             ? "Rewrite it in fresh, natural wording: same meaning, different sentences."
             : "Keep the original wording as much as possible; only tidy it up.",
-          language === "hindi"
-            ? "Write in simple Hindi (Devanagari script)."
-            : language === "english"
-              ? "Write in simple, natural English."
-              : "Write in Hinglish: Hindi written in Roman (English) letters, as people type on WhatsApp.",
+          language === "hinglish"
+            ? "Write in Hinglish: Hindi written in Roman (English) letters, as people type on WhatsApp."
+            : `Write in ${LANG_NAMES[language]} (translate if the original is in another language).`,
           hashtags
             ? "At the end, on a new line, add 6 to 10 relevant hashtags (mix of Hindi and English words, no spaces inside a hashtag)."
             : "Do not add hashtags.",
@@ -968,15 +981,13 @@ Deno.serve(async (req) => {
             ? String((await ownedRow("transcripts", id, me, "id,transcript")).transcript ?? "").trim()
             : String(body.text ?? "").trim().slice(0, 60000);
           if (!text) throw new HttpError(400, "There is no text");
-          const language = ["hindi", "english", "hinglish"].includes(String(body.language))
+          const language = [...VIDEO_LANGS, "hinglish"].includes(String(body.language))
             ? String(body.language)
             : "hindi";
           const langRule =
-            language === "hindi"
-              ? "Write everything in simple Hindi (Devanagari script)."
-              : language === "english"
-                ? "Write everything in simple, natural English."
-                : "Write everything in Hinglish: Hindi in Roman (English) letters.";
+            language === "hinglish"
+              ? "Write everything in Hinglish: Hindi in Roman (English) letters."
+              : `Write everything in ${LANG_NAMES[language]}.`;
           const raw = clean(
             await geminiText(
               "From this video transcript, prepare a ready-to-use social media post kit. " +
@@ -1045,12 +1056,13 @@ Deno.serve(async (req) => {
         const topic = String(body.topic ?? "").trim();
         if (!topic) throw new HttpError(400, "Enter a topic");
         const lengthKey = me.isAdmin ? String(body.length ?? "reel") : "reel";
+        const language = VIDEO_LANGS.includes(String(body.language)) ? String(body.language) : "hindi";
         const len = LENGTHS[lengthKey] ?? LENGTHS.reel;
         const min = Math.round(len.max * 0.75);
         const started = Date.now();
         let script = clean(
           await geminiText(
-            `Write a narration script in simple, natural Hindi (Devanagari script) for a social media video on this topic: "${topic}".\n` +
+            `Write a narration script in ${LANG_NAMES[language]} for a social media video on this topic: "${topic}".\n` +
               `Length: ${len.desc}. STRICT LIMIT: between ${min} and ${len.max} words in total. Count carefully.\n` +
               "Rules: start with a strong hook line; speak directly to the viewer; short clear sentences; " +
               "factually careful and respectful; no headings, no scene directions, no emojis, no hashtags, " +
@@ -1067,7 +1079,7 @@ Deno.serve(async (req) => {
             script = clean(
               await geminiText(
                 `Shorten this Hindi narration script to at most ${len.max} words. Keep the hook, the meaning ` +
-                  `and the style; keep it in Devanagari. Output only the shortened script.\n\n${script}`,
+                  `and the style and the language. Output only the shortened script.\n\n${script}`,
                 FAST_MODELS,
                 [],
                 left - 5_000,
@@ -1095,6 +1107,13 @@ Deno.serve(async (req) => {
         } else if (kind === "transcript_file") {
           bucket = "recordings";
           path = `${folder}tx-${crypto.randomUUID()}.${ext}`;
+        } else if (kind === "logo") {
+          bucket = "voice";
+          path = `${folder}logo.${ext}`;
+          // one logo per person: remove the older one
+          const { data: old } = await db.storage.from("voice").list(folder.replace(/\/$/, ""));
+          const olds = (old ?? []).filter((f) => f.name.startsWith("logo.")).map((f) => folder + f.name);
+          if (olds.length) await db.storage.from("voice").remove(olds);
         } else if (kind === "voice_sample") {
           bucket = "voice";
           path = `${folder}sample.${ext}`;
@@ -1113,7 +1132,13 @@ Deno.serve(async (req) => {
         const folder = ownerFolder(me);
         const { data } = await db.storage.from("voice").list(folder.replace(/\/$/, ""));
         const f = (data ?? []).find((x) => x.name.startsWith("sample."));
-        return json({ has_sample: !!f, updated_at: f?.updated_at ?? null });
+        const lg = (data ?? []).find((x) => x.name.startsWith("logo."));
+        let logo_url: string | null = null;
+        if (lg) {
+          const { data: su } = await db.storage.from("voice").createSignedUrl(folder + lg.name, 3600);
+          logo_url = su?.signedUrl ?? null;
+        }
+        return json({ has_sample: !!f, updated_at: f?.updated_at ?? null, logo_url });
       }
 
       case "create_video": {
@@ -1150,6 +1175,14 @@ Deno.serve(async (req) => {
           ai_images: body.ai_images === true,
           subtitles: body.subtitles !== false,
           non_commercial: body.non_commercial === true,
+          caption_style: ["classic", "box", "bold", "minimal"].includes(String(body.caption_style))
+            ? String(body.caption_style)
+            : "classic",
+          highlight: body.highlight === true,
+          voice_speed: Math.max(-30, Math.min(30, Math.round(Number(body.voice_speed) || 0))),
+          language: VIDEO_LANGS.includes(String(body.language)) ? String(body.language) : "hindi",
+          add_logo: body.add_logo === true,
+          end_text: String(body.end_text ?? "").trim().slice(0, 80) || null,
           source_transcript_id: typeof body.source_transcript_id === "string" ? body.source_transcript_id : null,
         };
         const { error } = await db.from("videos").insert(row);

@@ -46,6 +46,34 @@ SUPABASE_MAX = 48 * 1024 * 1024
 FPS = 30
 VOICES = {"ai_male": "hi-IN-MadhurNeural", "ai_female": "hi-IN-SwaraNeural"}
 FONT = "Noto Sans Devanagari"
+
+# Video languages: Microsoft voices (male, female) and the subtitle font for that script
+LANGS = {
+    "hindi": ("hi-IN-MadhurNeural", "hi-IN-SwaraNeural", "Noto Sans Devanagari"),
+    "english": ("en-IN-PrabhatNeural", "en-IN-NeerjaNeural", "Noto Sans"),
+    "marathi": ("mr-IN-ManoharNeural", "mr-IN-AarohiNeural", "Noto Sans Devanagari"),
+    "gujarati": ("gu-IN-NiranjanNeural", "gu-IN-DhwaniNeural", "Noto Sans Gujarati"),
+    "bengali": ("bn-IN-BashkarNeural", "bn-IN-TanishaaNeural", "Noto Sans Bengali"),
+    "tamil": ("ta-IN-ValluvarNeural", "ta-IN-PallaviNeural", "Noto Sans Tamil"),
+    "telugu": ("te-IN-MohanNeural", "te-IN-ShrutiNeural", "Noto Sans Telugu"),
+    "kannada": ("kn-IN-GaganNeural", "kn-IN-SapnaNeural", "Noto Sans Kannada"),
+    "malayalam": ("ml-IN-MidhunNeural", "ml-IN-SobhanaNeural", "Noto Sans Malayalam"),
+    "urdu": ("ur-IN-SalmanNeural", "ur-IN-GulNeural", "Noto Sans Arabic"),
+}
+
+
+def lang_of(job):
+    return job.get("language") if job.get("language") in LANGS else "hindi"
+
+
+def voice_name(job):
+    male, female, _font = LANGS[lang_of(job)]
+    return male if job["voice"] == "ai_male" else female
+
+
+def speech_rate(job):
+    sp = int(job.get("voice_speed") or 0)
+    return f"{max(-30, min(30, sp)):+d}%"
 UA = {"User-Agent": "video-maker/1.0"}
 
 log = T.log
@@ -492,11 +520,11 @@ def download_candidate(c, quality, base):
 
 
 # ------------------------------------------------------------- narration --
-async def _edge_tts(text, voice, out_path):
+async def _edge_tts(text, voice, out_path, rate="+0%"):
     import edge_tts
 
     words = []
-    com = edge_tts.Communicate(text, voice, boundary="WordBoundary")
+    com = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
     with open(out_path, "wb") as fh:
         async for ch in com.stream():
             if ch["type"] == "audio":
@@ -506,11 +534,11 @@ async def _edge_tts(text, voice, out_path):
     return words
 
 
-def tts_ai(text, voice, out_path):
+def tts_ai(text, voice, out_path, rate="+0%"):
     last = None
     for attempt in range(4):
         try:
-            return asyncio.run(_edge_tts(text, voice, out_path))
+            return asyncio.run(_edge_tts(text, voice, out_path, rate))
         except Exception as e:  # noqa: BLE001
             last = e
             log(f"edge-tts retry {attempt + 1}: {e}")
@@ -520,7 +548,7 @@ def tts_ai(text, voice, out_path):
 
 
 # ------------------------------------------------- sentence-exact timing --
-PHRASE_SPLIT = re.compile(r"(?<=[,،;:।॥!?\.])\s+")
+PHRASE_SPLIT = re.compile(r"(?<=[,،;:।॥۔!?\.])\s+")
 
 
 def trim_silence(src, dst):
@@ -803,17 +831,44 @@ def get_visual(i, plan, job, W, H, work, pick=None):
 
 
 # ------------------------------------------------------------- rendering --
-def final_mix(silent, narration, music, subs, total, vertical, is_user, out):
-    """Pictures + narration + soft music (+ burnt-in subtitles) -> the final mp4."""
+def get_logo(job, work):
+    """The owner's logo (uploaded once in the app), if 'Add my logo' is on."""
+    if not job.get("add_logo"):
+        return None
+    folder = job.get("user_id") or ""
+    try:
+        names = [f["name"] for f in storage_list("voice", folder) if f["name"].startswith("logo.")]
+        if not names:
+            log("logo: none uploaded")
+            return None
+        src = storage_download("voice", f"{folder}/{names[0]}" if folder else names[0], work / names[0])
+        png = work / "logo_ready.png"
+        run(["ffmpeg", "-y", "-v", "error", "-i", src, "-frames:v", "1", png])
+        return png
+    except Exception as e:  # noqa: BLE001
+        log("logo skipped:", type(e).__name__)
+        return None
+
+
+def final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=None, W=None):
+    """Pictures + narration + soft music (+ burnt-in subtitles, + logo in the corner) -> the final mp4."""
     vf = f"ass={subs}" if subs else "null"
+    logo_in, logo_fc = [], ""
+    if logo and W:
+        lw = int(W * (0.18 if vertical else 0.12)) // 2 * 2
+        logo_in = ["-i", str(logo)]
+        logo_fc = (f"[3:v]scale={lw}:-2,format=rgba,colorchannelmixer=aa=0.85[lg];"
+                   f"[vs][lg]overlay=W-w-{int(W * 0.04)}:{int(W * 0.04)}[v];")
     crf = "23" if vertical else "26"
     # users' reels are kept small (about 5 MB for 60 s) to save Supabase download quota
     rate = ["-maxrate", "520k", "-bufsize", "1040k"] if is_user else []
     abr = "96k" if is_user else "128k"
     fade = max(0.0, total - 2.5)
     run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", narration, "-stream_loop", "-1", "-i", music,
+         *logo_in,
          "-filter_complex",
-         f"[0:v]{vf}[v];[2:a]volume=0.10,afade=t=out:st={fade:.2f}:d=2.5[m];"
+         (f"[0:v]{vf}[vs];{logo_fc}" if logo_fc else f"[0:v]{vf}[v];") +
+         f"[2:a]volume=0.10,afade=t=out:st={fade:.2f}:d=2.5[m];"
          "[1:a]aresample=44100,aformat=channel_layouts=stereo[n];"
          "[n][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
          "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
@@ -936,19 +991,40 @@ def ass_time(t):
     return f"{int(h)}:{int(m):02d}:{s:05.2f}"
 
 
-def write_ass(caps, W, H, path: Path):
+# Caption looks: (base colour, highlight colour, size factor, outline factor, box?, bottom margin)
+# Colours are ASS &HAABBGGRR.
+CAPTION_STYLES = {
+    "classic": ("&H00FFFFFF", "&H0000D7FF", 1.00, 0.08, False, 0.22),
+    "box": ("&H00FFFFFF", "&H0000D7FF", 1.00, 0.25, True, 0.22),
+    "bold": ("&H0000D7FF", "&H00FFFFFF", 1.22, 0.13, False, 0.30),
+    "minimal": ("&H00FFFFFF", "&H0080E0A0", 0.85, 0.04, False, 0.12),
+}
+
+
+def esc_ass(t):
+    return t.replace("\n", " ").replace("{", "(").replace("}", ")").replace("\\", "/")
+
+
+def write_ass(caps, W, H, path: Path, style="classic", highlight=False, font=FONT, end_text=None, total=None):
     vertical = H > W
-    fs = int(H * (0.042 if vertical else 0.055))
-    mv = int(H * (0.22 if vertical else 0.06))
-    out = int(max(3, fs * 0.08))
+    base, hl, size_f, out_f, box, mv_f = CAPTION_STYLES.get(style, CAPTION_STYLES["classic"])
+    fs = int(H * (0.042 if vertical else 0.055) * size_f)
+    mv = int(H * (mv_f if vertical else min(mv_f, 0.08)))
+    out = int(max(2, fs * out_f))
+    # karaoke (\k): words start in SecondaryColour (base) and turn PrimaryColour (highlight) when spoken
+    primary, secondary = (hl, base) if highlight else (base, base)
+    border, outline_col, shadow = (3, "&H78000000", 0) if box else (1, "&H00000000", 1 if style != "minimal" else 0)
+    efs = int(H * (0.05 if vertical else 0.06))
     lines = [
         "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "WrapStyle: 0", "",
         "[V4+ Styles]",
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
         "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
-        f"Style: Default,{FONT},{fs},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,"
-        f"{out},1,2,{int(W * 0.06)},{int(W * 0.06)},{mv},1",
+        f"Style: Default,{font},{fs},{primary},{secondary},{outline_col},&H80000000,-1,0,0,0,100,100,0,0,"
+        f"{border},{out},{shadow},2,{int(W * 0.06)},{int(W * 0.06)},{mv},1",
+        f"Style: End,{font},{efs},&H00FFFFFF,&H00FFFFFF,&H78000000,&H80000000,-1,0,0,0,100,100,0,0,"
+        f"3,{int(efs * 0.35)},0,5,{int(W * 0.08)},{int(W * 0.08)},0,1",
         "", "[Events]",
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
     ]
@@ -957,8 +1033,18 @@ def write_ass(caps, W, H, path: Path):
     caps = [(st, (caps[i + 1][0] if i + 1 < len(caps) and 0 < caps[i + 1][0] - en < 0.6 else en), t)
             for i, (st, en, t) in enumerate(caps)]
     for st, en, text in caps:
-        text = text.replace("\n", " ").replace("{", "(").replace("}", ")")
-        lines.append(f"Dialogue: 0,{ass_time(st)},{ass_time(max(en, st + 0.4))},Default,,0,0,0,,{text}")
+        en = max(en, st + 0.4)
+        text = esc_ass(text)
+        if highlight:
+            words = text.split()
+            weights = [max(1, len(w)) for w in words]
+            span = max(0.1, en - st) * 100 * 0.92  # finish slightly before the line ends
+            ks = [max(1, int(span * w / sum(weights))) for w in weights]
+            text = " ".join(f"{{\\k{k}}}{w}" for k, w in zip(ks, words))
+        lines.append(f"Dialogue: 0,{ass_time(st)},{ass_time(en)},Default,,0,0,0,,{text}")
+    if end_text and total:
+        st = max(0.0, total - 3.0)
+        lines.append(f"Dialogue: 1,{ass_time(st)},{ass_time(total)},End,,0,0,0,,{{\\fad(300,0)}}{esc_ass(end_text)}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -1060,7 +1146,7 @@ def remake(job):
 
         progress("Making the final video", 85)
         out = work / "final.mp4"
-        final_mix(silent, narration, music, subs, total, vertical, is_user, out)
+        final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=get_logo(job, work), W=W)
         size = out.stat().st_size
         progress("Saving the video", 96)
         if size <= SUPABASE_MAX:
@@ -1163,7 +1249,7 @@ def main():
                 t = sentences[i]
                 raw = work / f"a{i:04d}.{'mp3' if sample is None else 'wav'}"
                 if sample is None:
-                    words = tts_ai(t, VOICES[job["voice"]], raw)
+                    words = tts_ai(t, voice_name(job), raw, speech_rate(job))
                 else:
                     words = tts_clone(t, sample, raw)
                 w = work / f"a{i:04d}_t.wav"
@@ -1296,13 +1382,18 @@ def main():
 
         music = make_music(total, work, bool(job["non_commercial"]))
         subs = work / "subs.ass"
-        has_subs = bool(job["subtitles"] and captions)
+        end_text = (job.get("end_text") or "").strip() or None
+        has_subs = bool((job["subtitles"] and captions) or end_text)
         if has_subs:
-            write_ass(captions, W, H, subs)
+            write_ass(captions if job["subtitles"] else [], W, H, subs, style=job.get("caption_style") or "classic",
+                      highlight=bool(job.get("highlight")), font=LANGS[lang_of(job)][2],
+                      end_text=(job.get("end_text") or "").strip() or None, total=total)
 
         progress("Making the final video", 90)
         out = work / "final.mp4"
-        final_mix(silent, narration, music, subs if has_subs else None, total, vertical, is_user, out)
+        logo = get_logo(job, work)
+        final_mix(silent, narration, music, subs if has_subs else None, total, vertical, is_user, out,
+                  logo=logo, W=W)
 
         try:
             save_edit_kit(job, work, texts, starts_of(scene_durs), scene_durs, visuals, plans,

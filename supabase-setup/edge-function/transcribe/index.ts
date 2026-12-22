@@ -1279,7 +1279,7 @@ Deno.serve(async (req) => {
         let q = db
           .from("downloads")
           .select(
-            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,created_at,user_id",
+            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,created_at,user_id",
           )
           .order("created_at", { ascending: false })
           .limit(100);

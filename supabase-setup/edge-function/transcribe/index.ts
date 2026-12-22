@@ -117,26 +117,38 @@ async function dispatch(jobId: string, workflow = "transcribe.yml"): Promise<str
 
 const GEMINI_MODELS = ["gemini-flash-latest", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash"];
 
+// The edge function itself is stopped by Supabase after about 150 s, so each Gemini
+// model gets a time limit and a slow one is skipped for the next, all within one budget.
 async function geminiText(
   prompt: string,
   models = GEMINI_MODELS,
   extraParts: Record<string, unknown>[] = [],
+  budgetMs = 120_000,
 ): Promise<string> {
   const key = Deno.env.get("GEMINI_API_KEY");
   if (!key) throw new Error("GEMINI_API_KEY secret not found in Supabase");
+  const deadline = Date.now() + budgetMs;
   let last = "";
-  for (const model of models) {
-    const r = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`,
-      {
+  for (const [i, model] of models.entries()) {
+    const left = deadline - Date.now();
+    if (left < 8_000) break;
+    // early models get a fair share; the last one may use what is left
+    const limit = i === models.length - 1 ? left : Math.min(left, 50_000);
+    let r: Response;
+    try {
+      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
         headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
         body: JSON.stringify({
           contents: [{ role: "user", parts: [...extraParts, { text: prompt }] }],
           generationConfig: { temperature: extraParts.length ? 0.2 : 0.8, maxOutputTokens: 16384 },
         }),
-      },
-    );
+        signal: AbortSignal.timeout(limit),
+      });
+    } catch {
+      last = `${model}: no reply in ${Math.round(limit / 1000)} s`;
+      continue;
+    }
     if (r.status === 404 || r.status === 429 || r.status >= 500) {
       last = `${model}: HTTP ${r.status}`;
       continue;
@@ -152,7 +164,10 @@ async function geminiText(
     if (text) return text;
     last = `${model}: empty reply`;
   }
-  throw new Error("Gemini is not responding right now (" + last + "). Please try again in a while.");
+  throw new HttpError(
+    503,
+    "Gemini is slow or busy right now (" + (last || "time limit") + "). Please try again in a minute.",
+  );
 }
 
 // light, fast models first for quick text jobs (rewriting a transcript for sharing)
@@ -883,6 +898,7 @@ Deno.serve(async (req) => {
         const lengthKey = me.isAdmin ? String(body.length ?? "reel") : "reel";
         const len = LENGTHS[lengthKey] ?? LENGTHS.reel;
         const min = Math.round(len.max * 0.75);
+        const started = Date.now();
         let script = clean(
           await geminiText(
             `Write a narration script in simple, natural Hindi (Devanagari script) for a social media video on this topic: "${topic}".\n` +
@@ -890,15 +906,27 @@ Deno.serve(async (req) => {
               "Rules: start with a strong hook line; speak directly to the viewer; short clear sentences; " +
               "factually careful and respectful; no headings, no scene directions, no emojis, no hashtags, " +
               "no speaker labels; write numbers as words where natural. Output only the script text.",
+            GEMINI_MODELS,
+            [],
+            100_000,
           ),
         );
-        if (wordCount(script) > len.max * 1.15) {
-          script = clean(
-            await geminiText(
-              `Shorten this Hindi narration script to at most ${len.max} words. Keep the hook, the meaning ` +
-                `and the style; keep it in Devanagari. Output only the shortened script.\n\n${script}`,
-            ),
-          );
+        // too long: ask a fast model to shorten it, only if there is time left (else keep it; it can be edited)
+        const left = 135_000 - (Date.now() - started);
+        if (wordCount(script) > len.max * 1.15 && left > 15_000) {
+          try {
+            script = clean(
+              await geminiText(
+                `Shorten this Hindi narration script to at most ${len.max} words. Keep the hook, the meaning ` +
+                  `and the style; keep it in Devanagari. Output only the shortened script.\n\n${script}`,
+                FAST_MODELS,
+                [],
+                left - 5_000,
+              ),
+            );
+          } catch {
+            /* keep the longer script */
+          }
         }
         await logActivity(me, "write_script", { topic: topic.slice(0, 200), length: lengthKey });
         return json({ script, words: wordCount(script) });

@@ -135,16 +135,25 @@ async function geminiText(
     // early models get a fair share; the last one may use what is left
     const limit = i === models.length - 1 ? left : Math.min(left, 50_000);
     let r: Response;
-    try {
-      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+    // "thinking" makes these models much slower and is not needed here: turn it off,
+    // and if a model does not accept that setting, ask it again without it
+    const call = (noThink: boolean) =>
+      fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
         method: "POST",
         headers: { "x-goog-api-key": key, "Content-Type": "application/json" },
         body: JSON.stringify({
           contents: [{ role: "user", parts: [...extraParts, { text: prompt }] }],
-          generationConfig: { temperature: extraParts.length ? 0.2 : 0.8, maxOutputTokens: 16384 },
+          generationConfig: {
+            temperature: extraParts.length ? 0.2 : 0.8,
+            maxOutputTokens: 16384,
+            ...(noThink ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          },
         }),
-        signal: AbortSignal.timeout(limit),
+        signal: AbortSignal.timeout(Math.max(5_000, deadline - Date.now() < limit ? deadline - Date.now() : limit)),
       });
+    try {
+      r = await call(true);
+      if (r.status === 400) r = await call(false);
     } catch {
       last = `${model}: no reply in ${Math.round(limit / 1000)} s`;
       continue;
@@ -351,6 +360,32 @@ async function giveBackQuota(jobId: string) {
   await db.from("usage").delete().eq("job_id", jobId);
 }
 
+// ------------------------------------------------------------ AI jobs --
+// Gemini can take a while, and phones drop long-waiting requests. So AI actions answer
+// at once with a job id, finish in the background, and the app asks "ai_result" every few seconds.
+declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
+
+async function startAiJob(work: () => Promise<Record<string, unknown>>): Promise<Response> {
+  const job = crypto.randomUUID();
+  const key = `ai:${job}`;
+  await db.from("app_state").insert({ key, value: JSON.stringify({ status: "running" }) });
+  const run = (async () => {
+    let value: Record<string, unknown>;
+    try {
+      value = { status: "done", result: await work() };
+    } catch (e) {
+      value = { status: "error", error: (e as Error).message || "Something went wrong" };
+    }
+    await db
+      .from("app_state")
+      .update({ value: JSON.stringify(value), updated_at: new Date().toISOString() })
+      .eq("key", key);
+  })();
+  if (typeof EdgeRuntime !== "undefined" && EdgeRuntime?.waitUntil) EdgeRuntime.waitUntil(run);
+  else await run;
+  return json({ job });
+}
+
 // ------------------------------------------------------------ cleanup --
 // Users' transcripts and videos are deleted 24 hours after they were made.
 async function cleanupIfDue() {
@@ -409,6 +444,11 @@ async function cleanupIfDue() {
       await db.from("downloads").update({ status: "expired", file_path: null }).eq("id", d.id);
     }
     const dayAgo = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+    await db
+      .from("app_state")
+      .delete()
+      .like("key", "ai:%")
+      .lt("updated_at", new Date(Date.now() - 3600 * 1000).toISOString());
     await db.from("login_attempts").delete().lt("created_at", dayAgo);
   } catch (e) {
     console.error("cleanup", e);
@@ -829,12 +869,13 @@ Deno.serve(async (req) => {
       }
 
       // rewrite a transcript for sharing (shorter / longer / new wording / hashtags / language)
-      case "rewrite_transcript": {
+      case "rewrite_transcript":
+        return startAiJob(async () => {
         // a saved transcript (id), or text from voice typing (text)
         const text = id
           ? String((await ownedRow("transcripts", id, me, "id,title,transcript")).transcript ?? "").trim()
           : String(body.text ?? "").trim().slice(0, 60000);
-        if (!text) return json({ error: "The transcript is empty" }, 400);
+        if (!text) throw new HttpError(400, "The transcript is empty");
         const length = ["short", "same", "long"].includes(String(body.length)) ? String(body.length) : "same";
         const language = ["hindi", "english", "hinglish"].includes(String(body.language))
           ? String(body.language)
@@ -868,15 +909,24 @@ Deno.serve(async (req) => {
           ),
         );
         await logActivity(me, id ? "transcript_rewrite" : "voice_rewrite", { id: id || null, length, language, reword, hashtags });
-        return json({ text: out });
+        return { text: out };
+        });
+
+      case "ai_result": {
+        const job = String(body.job ?? "");
+        if (!/^[0-9a-f-]{36}$/.test(job)) return json({ error: "Bad job" }, 400);
+        const { data } = await db.from("app_state").select("value").eq("key", `ai:${job}`).maybeSingle();
+        if (!data) return json({ status: "error", error: "Not found (please try again)" });
+        return json(JSON.parse(data.value));
       }
 
       // voice typing: a short recording from the phone -> text (more accurate than live typing)
-      case "voice_to_text": {
+      case "voice_to_text":
+        return startAiJob(async () => {
         const audio = String(body.audio ?? "");
         const mime = String(body.mime ?? "audio/webm").split(";")[0];
-        if (!audio || !/^audio\/[a-z0-9.+-]+$/i.test(mime)) return json({ error: "No recording received" }, 400);
-        if (audio.length > 14_000_000) return json({ error: "Recording is too long (keep it under about 10 minutes)" }, 400);
+        if (!audio || !/^audio\/[a-z0-9.+-]+$/i.test(mime)) throw new HttpError(400, "No recording received");
+        if (audio.length > 14_000_000) throw new HttpError(400, "Recording is too long (keep it under about 10 minutes)");
         const lang = body.language === "english" ? "english" : "hindi";
         const text = clean(
           await geminiText(
@@ -888,13 +938,14 @@ Deno.serve(async (req) => {
           ),
         );
         await logActivity(me, "voice_typing", { language: lang, chars: text.length });
-        return json({ text });
-      }
+        return { text };
+        });
 
       // ---------------- script -> video ----------------
-      case "write_script": {
+      case "write_script":
+        return startAiJob(async () => {
         const topic = String(body.topic ?? "").trim();
-        if (!topic) return json({ error: "Enter a topic" }, 400);
+        if (!topic) throw new HttpError(400, "Enter a topic");
         const lengthKey = me.isAdmin ? String(body.length ?? "reel") : "reel";
         const len = LENGTHS[lengthKey] ?? LENGTHS.reel;
         const min = Math.round(len.max * 0.75);
@@ -929,8 +980,8 @@ Deno.serve(async (req) => {
           }
         }
         await logActivity(me, "write_script", { topic: topic.slice(0, 200), length: lengthKey });
-        return json({ script, words: wordCount(script) });
-      }
+        return { script, words: wordCount(script) };
+        });
 
       case "upload_url": {
         const kind = String(body.kind ?? "");

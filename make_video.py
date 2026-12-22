@@ -166,6 +166,18 @@ def storage_remove(bucket, paths):
     )
 
 
+def save_thumb(video: Path, total: float):
+    """A small picture of the video (for the cards in 'My Videos'): videos/thumbs/<id>.jpg"""
+    try:
+        jpg = video.with_name("thumb.jpg")
+        at = max(0.0, min(1.5, (total or 3) / 3))
+        run(["ffmpeg", "-y", "-v", "error", "-ss", f"{at:.2f}", "-i", str(video), "-frames:v", "1",
+             "-vf", "scale=360:-2", "-q:v", "6", str(jpg)])
+        storage_upload("videos", f"thumbs/{VIDEO_ID}.jpg", jpg, "image/jpeg")
+    except Exception as e:  # noqa: BLE001
+        log("thumb skipped:", type(e).__name__)
+
+
 # --------------------------------------------------------------- GitHub --
 def gh(method, url, **kw):
     headers = kw.pop("headers", {})
@@ -239,6 +251,7 @@ def cleanup_expired():
             if v.get("recording_path"):
                 storage_remove("recordings", [v["recording_path"]])
             remove_edit_kit(v["id"])
+            storage_remove("videos", [f"thumbs/{v['id']}.jpg"])
             sb_update(v["id"], status="expired", video_path=None, progress=None, editable=False, scenes=None)
             log("expired", v["id"])
 
@@ -249,6 +262,7 @@ def cleanup_expired():
             if v.get("recording_path"):
                 storage_remove("recordings", [v["recording_path"]])
             remove_edit_kit(v["id"])
+            storage_remove("videos", [f"thumbs/{v['id']}.jpg"])
             sb_delete("videos", v["id"])
             log("user video deleted", v["id"])
         for t in sb_select("transcripts", {"select": "id", "user_id": "not.is.null",
@@ -1149,6 +1163,7 @@ def remake(job):
         final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=get_logo(job, work), W=W)
         size = out.stat().st_size
         progress("Saving the video", 96)
+        save_thumb(out, sum(sc["dur"] for sc in scenes))
         if size <= SUPABASE_MAX:
             path = f"{VIDEO_ID}.mp4"
             storage_upload("videos", path, out, "video/mp4")
@@ -1404,6 +1419,7 @@ def main():
         size = out.stat().st_size
         log(f"final: {size / 1e6:.1f} MB, {total:.1f} s")
         progress("Saving the video", 96)
+        save_thumb(out, total)
         if size <= SUPABASE_MAX:
             path = f"{VIDEO_ID}.mp4"
             storage_upload("videos", path, out, "video/mp4")

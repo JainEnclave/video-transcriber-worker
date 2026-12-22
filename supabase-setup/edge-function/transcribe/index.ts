@@ -1268,10 +1268,18 @@ Deno.serve(async (req) => {
         const { data, error } = await q;
         if (error) throw error;
         const names = me.isAdmin ? await userNames() : {};
+        // small pictures of finished videos (made by the worker; older videos have none)
+        const thumbs: Record<string, string> = {};
+        const done = (data ?? []).filter((v) => v.status === "done").map((v) => `thumbs/${v.id}.jpg`);
+        if (done.length) {
+          const { data: signed } = await db.storage.from("videos").createSignedUrls(done, 6 * 3600);
+          for (const sgn of signed ?? []) if (sgn.signedUrl && sgn.path) thumbs[sgn.path] = sgn.signedUrl;
+        }
         const items = (data ?? []).map(({ script, user_id, ...rest }) => ({
           ...rest,
           owner: me.isAdmin ? (user_id ? names[user_id] ?? "?" : null) : null,
           preview: script ? script.slice(0, 120) : null,
+          thumb: thumbs[`thumbs/${rest.id}.jpg`] ?? null,
         }));
         return json({ items });
       }
@@ -1368,6 +1376,7 @@ Deno.serve(async (req) => {
         const v = await ownedRow("videos", id, me, "id,title,storage,video_path,recording_path");
         if (v.storage === "supabase" && v.video_path) await db.storage.from("videos").remove([v.video_path]);
         if (v.recording_path) await db.storage.from("recordings").remove([v.recording_path]);
+        await db.storage.from("videos").remove([`thumbs/${id}.jpg`]);
         await removeEditKit(id);
         const { error } = await db.from("videos").delete().eq("id", id);
         if (error) throw error;

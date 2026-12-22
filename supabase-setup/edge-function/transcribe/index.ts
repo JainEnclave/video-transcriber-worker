@@ -386,6 +386,24 @@ async function startAiJob(work: () => Promise<Record<string, unknown>>): Promise
   return json({ job });
 }
 
+// ------------------------------------------------------------ edit scenes --
+const MAX_REMAKES_PER_DAY = 3; // per video, not counted in the quota
+
+function istToday() {
+  return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+}
+
+async function removeEditKit(videoId: string) {
+  try {
+    const dir = `edit/${videoId}`;
+    const { data } = await db.storage.from("videos").list(dir, { limit: 1000 });
+    const names = (data ?? []).filter((f) => f.id).map((f) => `${dir}/${f.name}`);
+    if (names.length) await db.storage.from("videos").remove(names);
+  } catch (e) {
+    console.error("edit kit", e);
+  }
+}
+
 // ------------------------------------------------------------ cleanup --
 // Users' transcripts and videos are deleted 24 hours after they were made.
 async function cleanupIfDue() {
@@ -402,6 +420,7 @@ async function cleanupIfDue() {
     for (const v of vids ?? []) {
       if (v.storage === "supabase" && v.video_path) await db.storage.from("videos").remove([v.video_path]);
       if (v.recording_path) await db.storage.from("recordings").remove([v.recording_path]);
+      await removeEditKit(v.id);
       await db.from("videos").delete().eq("id", v.id);
     }
     await db.from("transcripts").delete().not("user_id", "is", null).lt("created_at", cutoff);
@@ -1070,6 +1089,9 @@ Deno.serve(async (req) => {
         if (kind === "recording") {
           bucket = "recordings";
           path = `${folder}${crypto.randomUUID()}.${ext}`;
+        } else if (kind === "scene_file") {
+          bucket = "recordings";
+          path = `${folder}scene-${crypto.randomUUID()}.${ext}`;
         } else if (kind === "transcript_file") {
           bucket = "recordings";
           path = `${folder}tx-${crypto.randomUUID()}.${ext}`;
@@ -1154,7 +1176,7 @@ Deno.serve(async (req) => {
         let q = db
           .from("videos")
           .select(
-            "id,title,format,quality,voice,status,progress,progress_pct,error,storage,size_bytes,duration_sec,created_at,script,user_id",
+            "id,title,format,quality,voice,status,progress,progress_pct,error,storage,size_bytes,duration_sec,created_at,script,user_id,editable",
           )
           .order("created_at", { ascending: false })
           .limit(100);
@@ -1183,10 +1205,86 @@ Deno.serve(async (req) => {
         return json({ url: s.signedUrl, needs_github_login: false });
       }
 
+      // scenes of a finished video, with pictures to show and other stock choices
+      case "get_scenes": {
+        const v = await ownedRow("videos", id, me, "id,status,editable,scenes,remake_count,remake_day");
+        if (!v.editable || !v.scenes) return json({ error: "This video cannot be edited" }, 400);
+        type Alt = { id: string; kind: string; thumb?: string };
+        type Scene = { text: string; dur: number; kind: string; src: { type: string; thumb?: string; path?: string; ai?: boolean }; alts?: Alt[] };
+        const scenes: Scene[] = v.scenes.scenes ?? [];
+        const out = await Promise.all(
+          scenes.map(async (sc, i) => {
+            let thumb: string | null = sc.src?.thumb ?? null;
+            if (sc.src?.type === "storage" && sc.src.path && sc.kind === "image") {
+              const { data } = await db.storage.from("videos").createSignedUrl(sc.src.path, 3600);
+              thumb = data?.signedUrl ?? null;
+            }
+            return {
+              i,
+              text: sc.text,
+              dur: sc.dur,
+              kind: sc.kind,
+              source: sc.src?.type === "storage" ? (sc.src.ai ? "ai" : "own") : sc.src?.type === "url" ? "stock" : "plain",
+              thumb,
+              alts: (sc.alts ?? []).map((a) => ({ id: a.id, kind: a.kind, thumb: a.thumb ?? null })),
+            };
+          }),
+        );
+        const used = v.remake_day === istToday() ? v.remake_count : 0;
+        return json({ scenes: out, remakes_left: Math.max(0, MAX_REMAKES_PER_DAY - used), busy: v.status !== "done" });
+      }
+
+      // re-make a finished video with some scenes changed (not counted in the quota)
+      case "remake_video": {
+        const v = await ownedRow("videos", id, me, "id,title,status,editable,scenes,remake_count,remake_day");
+        if (!v.editable || !v.scenes) return json({ error: "This video cannot be edited" }, 400);
+        if (v.status !== "done") return json({ error: "Wait until the video is ready" }, 400);
+        const today = istToday();
+        const used = v.remake_day === today ? v.remake_count : 0;
+        if (used >= MAX_REMAKES_PER_DAY)
+          return json({ error: `This video can be re-made ${MAX_REMAKES_PER_DAY} times a day. Try again tomorrow.` }, 429);
+        const scenes = v.scenes.scenes ?? [];
+        const raw = (body.changes ?? {}) as Record<string, { type?: string; alt_id?: string; prompt?: string; path?: string }>;
+        const changes: Record<string, unknown> = {};
+        for (const [k, c] of Object.entries(raw)) {
+          const i = Number(k);
+          if (!Number.isInteger(i) || i < 0 || i >= scenes.length || !c) continue;
+          if (c.type === "alt" && (scenes[i].alts ?? []).some((a: { id: string }) => a.id === c.alt_id))
+            changes[k] = { type: "alt", alt_id: c.alt_id };
+          else if (c.type === "ai") changes[k] = { type: "ai", prompt: String(c.prompt ?? "").slice(0, 300) };
+          else if (c.type === "upload" && typeof c.path === "string" && c.path.startsWith(`${ownerFolder(me)}scene-`) && !c.path.includes(".."))
+            changes[k] = { type: "upload", path: c.path };
+        }
+        if (!Object.keys(changes).length) return json({ error: "Choose at least one scene to change" }, 400);
+        const { error } = await db
+          .from("videos")
+          .update({
+            scene_changes: changes,
+            remake: true,
+            status: "pending",
+            error: null,
+            progress: null,
+            progress_pct: null,
+            remake_count: used + 1,
+            remake_day: today,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", id);
+        if (error) throw error;
+        await logActivity(me, "video_remake", { id, title: v.title, scenes: Object.keys(changes).length });
+        const err = await dispatch(id, "make_video.yml");
+        if (err) {
+          await db.from("videos").update({ status: "done", remake: false, error: "Re-make could not start: " + err }).eq("id", id);
+          return json({ error: err }, 502);
+        }
+        return json({ ok: true });
+      }
+
       case "delete_video": {
         const v = await ownedRow("videos", id, me, "id,title,storage,video_path,recording_path");
         if (v.storage === "supabase" && v.video_path) await db.storage.from("videos").remove([v.video_path]);
         if (v.recording_path) await db.storage.from("recordings").remove([v.recording_path]);
+        await removeEditKit(id);
         const { error } = await db.from("videos").delete().eq("id", id);
         if (error) throw error;
         await logActivity(me, "video_delete", { id, title: v.title });

@@ -210,7 +210,8 @@ def cleanup_expired():
                 gh_release_delete_by_url(v["video_path"])
             if v.get("recording_path"):
                 storage_remove("recordings", [v["recording_path"]])
-            sb_update(v["id"], status="expired", video_path=None, progress=None)
+            remove_edit_kit(v["id"])
+            sb_update(v["id"], status="expired", video_path=None, progress=None, editable=False, scenes=None)
             log("expired", v["id"])
 
         for v in sb_select("videos", {"select": "id,storage,video_path,recording_path",
@@ -219,6 +220,7 @@ def cleanup_expired():
                 storage_remove("videos", [v["video_path"]])
             if v.get("recording_path"):
                 storage_remove("recordings", [v["recording_path"]])
+            remove_edit_kit(v["id"])
             sb_delete("videos", v["id"])
             log("user video deleted", v["id"])
         for t in sb_select("transcripts", {"select": "id", "user_id": "not.is.null",
@@ -425,6 +427,10 @@ def choose_stock(texts, plans, vertical):
     scene gets an AI image made for it. Instant: no extra Gemini call."""
     with ThreadPoolExecutor(max_workers=4) as ex:
         all_c = list(ex.map(lambda p: stock_candidates(p, vertical), plans))
+    for i, cands in enumerate(all_c):
+        _alts[i] = [{"id": c["id"], "kind": c["kind"], "url": hit_url(c["kind"], c["hit"], 720),
+                     "url_hd": hit_url(c["kind"], c["hit"], 1080), "thumb": hit_thumb(c["kind"], c["hit"]),
+                     "tags": c["tags"]} for c in cands]
     picks, used = [], set()
     for plan, cands in zip(plans, all_c):
         main = _words(plan["q"][0]) if plan["q"] else set()
@@ -450,19 +456,38 @@ def choose_stock(texts, plans, vertical):
     return picks
 
 
-def download_candidate(c, quality, base):
-    h = c["hit"]
-    if c["kind"] == "video":
+# Where each scene's picture came from, so the scene can be kept or changed later ("Edit scenes")
+_src = {}      # str(local file) -> {"type": "url", "url": ..., "thumb": ...} | {"type": "ai"}
+_alts = {}     # scene index -> other stock items the user can pick instead
+
+
+def hit_url(kind, h, quality):
+    if kind == "video":
         want = "large" if quality >= 1080 else "medium"
         v = h["videos"].get(want) or h["videos"].get("medium") or h["videos"].get("small")
-        if not v or not v.get("url"):
-            return None
-        dest = base.with_suffix(".mp4")
-        download(v["url"], dest)
-    else:
-        dest = base.with_suffix(".jpg")
-        download(h.get("largeImageURL") or h["webformatURL"], dest)
+        return (v or {}).get("url")
+    return h.get("largeImageURL") or h.get("webformatURL")
+
+
+def hit_thumb(kind, h):
+    if kind == "video":
+        for size in ("tiny", "small", "medium"):
+            t = (h.get("videos", {}).get(size) or {}).get("thumbnail")
+            if t:
+                return t
+        return None
+    return h.get("webformatURL") or h.get("previewURL")
+
+
+def download_candidate(c, quality, base):
+    h = c["hit"]
+    url = hit_url(c["kind"], h, quality)
+    if not url:
+        return None
+    dest = base.with_suffix(".mp4" if c["kind"] == "video" else ".jpg")
+    download(url, dest)
     _used.add(c["id"])
+    _src[str(dest)] = {"type": "url", "url": url, "thumb": hit_thumb(c["kind"], h)}
     return c["kind"], dest
 
 
@@ -673,6 +698,7 @@ def pick_stock_video(queries, vertical, quality, dest):
             try:
                 download(v["url"], dest)
                 _used.add(vid)
+                _src[str(dest)] = {"type": "url", "url": v["url"], "thumb": hit_thumb("video", h)}
                 return "video"
             except Exception as e:  # noqa: BLE001
                 log("pixabay video dl failed", e)
@@ -686,6 +712,7 @@ def pick_stock_video(queries, vertical, quality, dest):
             try:
                 download(files[0]["link"], dest)
                 _used.add(vid)
+                _src[str(dest)] = {"type": "url", "url": files[0]["link"], "thumb": h.get("image")}
                 return "video"
             except Exception as e:  # noqa: BLE001
                 log("pexels dl failed", e)
@@ -701,6 +728,8 @@ def pick_stock_image(queries, vertical, dest):
             try:
                 download(h.get("largeImageURL") or h["webformatURL"], dest)
                 _used.add(iid)
+                _src[str(dest)] = {"type": "url", "url": h.get("largeImageURL") or h["webformatURL"],
+                                   "thumb": hit_thumb("image", h)}
                 return "image"
             except Exception as e:  # noqa: BLE001
                 log("pixabay image dl failed", e)
@@ -729,6 +758,7 @@ def ai_image(prompt, W, H, dest):
                     r = requests.get(url, params=params, headers={**UA, **headers}, timeout=180)
                     if r.ok and r.headers.get("content-type", "").startswith("image") and len(r.content) > 5000:
                         dest.write_bytes(r.content)
+                        _src[str(dest)] = {"type": "ai"}
                         time.sleep(gap)
                         return "image"
                     log(f"pollinations HTTP {r.status_code}")
@@ -773,6 +803,74 @@ def get_visual(i, plan, job, W, H, work, pick=None):
 
 
 # ------------------------------------------------------------- rendering --
+def final_mix(silent, narration, music, subs, total, vertical, is_user, out):
+    """Pictures + narration + soft music (+ burnt-in subtitles) -> the final mp4."""
+    vf = f"ass={subs}" if subs else "null"
+    crf = "23" if vertical else "26"
+    # users' reels are kept small (about 5 MB for 60 s) to save Supabase download quota
+    rate = ["-maxrate", "520k", "-bufsize", "1040k"] if is_user else []
+    abr = "96k" if is_user else "128k"
+    fade = max(0.0, total - 2.5)
+    run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", narration, "-stream_loop", "-1", "-i", music,
+         "-filter_complex",
+         f"[0:v]{vf}[v];[2:a]volume=0.10,afade=t=out:st={fade:.2f}:d=2.5[m];"
+         "[1:a]aresample=44100,aformat=channel_layouts=stereo[n];"
+         "[n][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
+         "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
+         "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, *rate, "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-b:a", abr, "-movflags", "+faststart", out], timeout=5400)
+
+
+def starts_of(durs):
+    out, t = [], 0.0
+    for d in durs:
+        out.append(round(t, 3))
+        t += d
+    return out
+
+
+def edit_dir(video_id):
+    return f"edit/{video_id}"
+
+
+def remove_edit_kit(video_id):
+    d = edit_dir(video_id)
+    try:
+        names = [f"{d}/{f['name']}" for f in storage_list("videos", d) if f.get("id")]
+        if names:
+            storage_remove("videos", names)
+    except Exception as e:  # noqa: BLE001
+        log("edit kit not removed:", type(e).__name__)
+
+
+def save_edit_kit(job, work, texts, starts, durs, visuals, plans, narration, music, subs, W, H, total):
+    """Keep what is needed to re-make this video with other pictures: voice, music, subtitles,
+    AI pictures, and for each scene where its picture came from (+ other stock choices)."""
+    d = edit_dir(job["id"])
+    nar = work / "edit_narration.m4a"
+    run(["ffmpeg", "-y", "-v", "error", "-i", narration, "-ac", "1", "-c:a", "aac", "-b:a", "64k", nar])
+    storage_upload("videos", f"{d}/narration.m4a", nar, "audio/mp4")
+    mus = work / "edit_music.m4a"
+    run(["ffmpeg", "-y", "-v", "error", "-i", music, "-t", f"{total + 1:.2f}", "-c:a", "aac", "-b:a", "64k", mus])
+    storage_upload("videos", f"{d}/music.m4a", mus, "audio/mp4")
+    if subs:
+        storage_upload("videos", f"{d}/subs.ass", subs, "text/plain")
+    scenes = []
+    for i, (text, st, du, (kind, path)) in enumerate(zip(texts, starts, durs, visuals)):
+        src = _src.get(str(path)) if path else None
+        if kind == "color" or not path:
+            src = {"type": "color"}
+        elif not src or src.get("type") == "ai":
+            # AI (or unknown) picture: keep the file itself
+            sp = f"{d}/scene_{i:03d}{Path(path).suffix}"
+            storage_upload("videos", sp, Path(path), "image/jpeg" if kind == "image" else "video/mp4")
+            src = {"type": "storage", "path": sp, "ai": bool(src)}
+        scenes.append({"text": text, "start": st, "dur": round(du, 3), "kind": kind, "src": src,
+                       "img": plans[i].get("img", "") if i < len(plans) else "",
+                       "alts": [a for a in _alts.get(i, []) if a["url"]][:6]})
+    manifest = {"W": W, "H": H, "total": round(total, 3), "subs": bool(subs), "scenes": scenes}
+    sb_update(scenes=manifest, editable=True)
+    log(f"edit kit saved: {len(scenes)} scenes")
 def render_clip(kind, src, dur, W, H, dst):
     common = ["-t", f"{dur:.3f}", "-an", "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
               "-crf", "20", "-pix_fmt", "yuv420p", dst]
@@ -865,8 +963,138 @@ def write_ass(caps, W, H, path: Path):
 
 
 # ------------------------------------------------------------------ main --
+def remake(job):
+    """Re-make a finished video with some scenes changed. Voice, music and subtitles stay the same.
+    On any problem the old video stays as it is (status goes back to 'done' with a note)."""
+    man = job.get("scenes") or {}
+    changes = job.get("scene_changes") or {}
+    scenes = man.get("scenes") or []
+    if not scenes:
+        raise RuntimeError("This video cannot be edited (no scene data)")
+    W, H, total = int(man["W"]), int(man["H"]), float(man["total"])
+    vertical = H > W
+    is_user = bool(job.get("user_id"))
+    d = edit_dir(job["id"])
+    log(f"Re-make {VIDEO_ID}: {len(changes)} of {len(scenes)} scenes changed")
+    with tempfile.TemporaryDirectory() as td:
+        work = Path(td)
+        progress("Getting the voice and music", 10)
+        narration = storage_download("videos", f"{d}/narration.m4a", work / "narration.m4a")
+        music = storage_download("videos", f"{d}/music.m4a", work / "music.m4a")
+        subs = storage_download("videos", f"{d}/subs.ass", work / "subs.ass") if man.get("subs") else None
+
+        def visual(i):
+            sc = scenes[i]
+            ch = changes.get(str(i))
+            base = work / f"m{i:04d}"
+            try:
+                if ch and ch.get("type") == "alt":
+                    a = next((x for x in sc.get("alts", []) if x["id"] == ch.get("alt_id")), None)
+                    if not a:
+                        raise RuntimeError("choice not found")
+                    url = a.get("url_hd") if int(job["quality"]) >= 1080 and a.get("url_hd") else a["url"]
+                    dest = base.with_suffix(".mp4" if a["kind"] == "video" else ".jpg")
+                    download(url, dest)
+                    return a["kind"], dest, {"type": "url", "url": url, "thumb": a.get("thumb")}
+                if ch and ch.get("type") == "ai":
+                    prompt = (ch.get("prompt") or "").strip()
+                    if prompt and re.search(r"[^\x00-\x7f]", prompt):
+                        # Hindi wish -> short English picture description
+                        prompt = T.gemini_generate([{"text": "Turn this into a short English description "
+                                                     "of a photo (one line, no quotes): " + prompt}],
+                                                   "[img]", models=T.FAST_TEXT_MODELS, timeout=40).strip()
+                    prompt = prompt or sc.get("img") or sc["text"]
+                    dest = base.with_suffix(".jpg")
+                    if ai_image(prompt, W, H, dest):
+                        sp = f"{d}/scene_{i:03d}.jpg"
+                        storage_upload("videos", sp, dest, "image/jpeg")
+                        return "image", dest, {"type": "storage", "path": sp, "ai": True}
+                    raise RuntimeError("AI picture could not be made")
+                if ch and ch.get("type") == "upload":
+                    path = ch["path"]
+                    ext = Path(path).suffix.lower()
+                    kind = "image" if ext in (".jpg", ".jpeg", ".png", ".webp", ".heic") else "video"
+                    raw = storage_download("recordings", path, base.with_suffix(ext or ".bin"))
+                    if kind == "image" and ext not in (".jpg", ".jpeg"):
+                        jpg = base.with_suffix(".jpg")
+                        run(["ffmpeg", "-y", "-v", "error", "-i", raw, jpg])
+                        raw = jpg
+                    sp = f"{d}/scene_{i:03d}{Path(raw).suffix}"
+                    storage_upload("videos", sp, Path(raw), "image/jpeg" if kind == "image" else "video/mp4")
+                    storage_remove("recordings", [path])
+                    return kind, Path(raw), {"type": "storage", "path": sp}
+                # unchanged scene: the same picture as before
+                src = sc.get("src") or {"type": "color"}
+                if src["type"] == "url":
+                    dest = base.with_suffix(".mp4" if sc["kind"] == "video" else ".jpg")
+                    download(src["url"], dest)
+                    return sc["kind"], dest, src
+                if src["type"] == "storage":
+                    dest = storage_download("videos", src["path"], base.with_suffix(Path(src["path"]).suffix))
+                    return sc["kind"], dest, src
+            except Exception as e:  # noqa: BLE001
+                log(f"scene {i}: {type(e).__name__} {str(e)[:150]}")
+                if ch:
+                    raise RuntimeError(f"Scene {i + 1} could not be changed ({str(e)[:80]})") from e
+            return "color", None, {"type": "color"}
+
+        progress("Getting the pictures", 25)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            got = list(ex.map(visual, range(len(scenes))))
+
+        progress("Joining the video", 50)
+        clips = [work / f"c{i:04d}.mp4" for i in range(len(scenes))]
+
+        def mk(i):
+            kind, src, _ = got[i]
+            try:
+                render_clip(kind, src, scenes[i]["dur"], W, H, clips[i])
+            except Exception as e:  # noqa: BLE001
+                log(f"clip {i} failed ({e}); plain background")
+                render_clip("color", None, scenes[i]["dur"], W, H, clips[i])
+
+        with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
+            list(ex.map(mk, range(len(clips))))
+        silent = work / "silent.mp4"
+        concat_files(clips, silent, list_name="vlist.txt")
+
+        progress("Making the final video", 85)
+        out = work / "final.mp4"
+        final_mix(silent, narration, music, subs, total, vertical, is_user, out)
+        size = out.stat().st_size
+        progress("Saving the video", 96)
+        if size <= SUPABASE_MAX:
+            path = f"{VIDEO_ID}.mp4"
+            storage_upload("videos", path, out, "video/mp4")
+            storage, video_path = "supabase", path
+        else:
+            storage, video_path = "github", gh_release_upload(out, job.get("title"))
+        if job.get("storage") == "github" and job.get("video_path") and job["video_path"] != video_path:
+            gh_release_delete_by_url(job["video_path"])
+        for i, (kind, _p, src) in enumerate(got):
+            scenes[i]["kind"], scenes[i]["src"] = kind, src
+        man["scenes"] = scenes
+        sb_update(status="done", progress=None, progress_pct=100, error=None, storage=storage,
+                  video_path=video_path, size_bytes=size, scenes=man, scene_changes=None, remake=False)
+        log("RE-MADE", storage)
+        _notify("Video re-made", (job.get("title") or "Your edited video is ready.")[:120])
+
+
 def main():
     job = sb_get("videos", VIDEO_ID)
+    if job.get("remake"):
+        _owner["user_id"] = job.get("user_id")
+        sb_update(status="processing", error=None, progress="Starting the re-make", progress_pct=2)
+        try:
+            remake(job)
+        except Exception as e:  # noqa: BLE001
+            msg = str(e)
+            log("RE-MAKE FAILED:", msg[-400:])
+            # keep the old video: back to 'done' with a note (no refund trigger, nothing lost)
+            sb_update(status="done", progress=None, progress_pct=None, remake=False,
+                      error="Re-make failed, the old video is kept: " + msg[-200:])
+            _notify("Re-make failed", "The old video is kept. Open the app to try again.")
+        return
     log(f"Video {VIDEO_ID}: format={job['format']} quality={job['quality']} voice={job['voice']} "
         f"ai_images={job['ai_images']} subtitles={job['subtitles']} non_commercial={job['non_commercial']}")
     _owner["user_id"] = job.get("user_id")
@@ -1068,26 +1296,19 @@ def main():
 
         music = make_music(total, work, bool(job["non_commercial"]))
         subs = work / "subs.ass"
-        vf = "null"
-        if job["subtitles"] and captions:
+        has_subs = bool(job["subtitles"] and captions)
+        if has_subs:
             write_ass(captions, W, H, subs)
-            vf = f"ass={subs}"
 
         progress("Making the final video", 90)
         out = work / "final.mp4"
-        crf = "23" if vertical else "26"
-        # users' reels are kept small (about 5 MB for 60 s) to save Supabase download quota
-        rate = ["-maxrate", "520k", "-bufsize", "1040k"] if is_user else []
-        abr = "96k" if is_user else "128k"
-        fade = max(0.0, total - 2.5)
-        run(["ffmpeg", "-y", "-v", "error", "-i", silent, "-i", narration, "-stream_loop", "-1", "-i", music,
-             "-filter_complex",
-             f"[0:v]{vf}[v];[2:a]volume=0.10,afade=t=out:st={fade:.2f}:d=2.5[m];"
-             "[1:a]aresample=44100,aformat=channel_layouts=stereo[n];"
-             "[n][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
-             "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
-             "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, *rate, "-pix_fmt", "yuv420p",
-             "-c:a", "aac", "-b:a", abr, "-movflags", "+faststart", out], timeout=5400)
+        final_mix(silent, narration, music, subs if has_subs else None, total, vertical, is_user, out)
+
+        try:
+            save_edit_kit(job, work, texts, starts_of(scene_durs), scene_durs, visuals, plans,
+                          narration, music, subs if has_subs else None, W, H, total)
+        except Exception as e:  # noqa: BLE001
+            log("edit kit not saved:", type(e).__name__, str(e)[:200])
 
         size = out.stat().st_size
         log(f"final: {size / 1e6:.1f} MB, {total:.1f} s")

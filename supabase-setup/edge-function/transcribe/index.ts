@@ -887,18 +887,32 @@ Deno.serve(async (req) => {
       case "list": {
         let q = db
           .from("transcripts")
-          .select("id,url,platform,title,status,error,include_lyrics,created_at,updated_at,transcript,user_id")
+          .select("id,url,platform,title,status,error,include_lyrics,srt_status,created_at,updated_at,transcript,user_id")
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
+        // Search in title, link and the full transcript text
+        const term = String(body.q ?? "")
+          .replace(/[%_,()*\\"'.:]/g, " ")
+          .trim()
+          .slice(0, 60);
+        if (term) q = q.or(`title.ilike."*${term}*",transcript.ilike."*${term}*",url.ilike."*${term}*"`);
         const { data, error } = await q;
         if (error) throw error;
         const names = me.isAdmin ? await userNames() : {};
-        const items = (data ?? []).map(({ transcript, user_id, ...rest }) => ({
-          ...rest,
-          owner: me.isAdmin ? (user_id ? names[user_id] ?? "?" : null) : null,
-          preview: transcript ? transcript.slice(0, 160) : null,
-        }));
+        const low = term.toLowerCase();
+        const items = (data ?? []).map(({ transcript, user_id, ...rest }) => {
+          let preview = transcript ? transcript.slice(0, 160) : null;
+          if (low && transcript) {
+            const at = transcript.toLowerCase().indexOf(low);
+            if (at > 60) preview = "…" + transcript.slice(at - 50, at + 110);
+          }
+          return {
+            ...rest,
+            owner: me.isAdmin ? (user_id ? names[user_id] ?? "?" : null) : null,
+            preview,
+          };
+        });
         return json({ items });
       }
 
@@ -913,6 +927,28 @@ Deno.serve(async (req) => {
         if (error) throw error;
         await logActivity(me, "transcript_delete", { id, title: row.title });
         return json({ ok: true });
+      }
+
+      case "make_srt": {
+        const row = await ownedRow("transcripts", id, me, "id,url,title,status,srt_status");
+        if (String(row.url).startsWith("upload://"))
+          throw new HttpError(400, "An SRT can be made only for video links. Your own file is not kept after the transcript.");
+        if (row.status !== "done") throw new HttpError(400, "The transcript is not ready yet.");
+        if (row.srt_status === "pending" || row.srt_status === "processing") return json({ ok: true });
+        const { error } = await db.from("transcripts").update({ srt_status: "pending", srt: null }).eq("id", id);
+        if (error) throw error;
+        const err = await dispatch(`srt:${id}`);
+        if (err) {
+          await db.from("transcripts").update({ srt_status: null }).eq("id", id);
+          throw new HttpError(502, err);
+        }
+        await logActivity(me, "transcript_srt", { id, title: row.title });
+        return json({ ok: true });
+      }
+
+      case "get_srt": {
+        const row = await ownedRow("transcripts", id, me, "id,title,srt,srt_status");
+        return json({ srt: row.srt ?? null, status: row.srt_status ?? null, title: row.title ?? null });
       }
 
       case "retry": {
@@ -1053,7 +1089,14 @@ Deno.serve(async (req) => {
       // ---------------- script -> video ----------------
       case "write_script":
         return startAiJob(async () => {
-        const topic = String(body.topic ?? "").trim();
+        // id = a finished transcript: write a NEW script on the same subject, in fresh words
+        const source = id
+          ? String((await ownedRow("transcripts", id, me, "id,transcript")).transcript ?? "")
+              .trim()
+              .slice(0, 30000)
+          : "";
+        if (id && !source) throw new HttpError(400, "The transcript is empty");
+        const topic = source ? "the subject of the video transcript given below" : String(body.topic ?? "").trim();
         if (!topic) throw new HttpError(400, "Enter a topic");
         const lengthKey = me.isAdmin ? String(body.length ?? "reel") : "reel";
         const language = VIDEO_LANGS.includes(String(body.language)) ? String(body.language) : "hindi";
@@ -1066,7 +1109,12 @@ Deno.serve(async (req) => {
               `Length: ${len.desc}. STRICT LIMIT: between ${min} and ${len.max} words in total. Count carefully.\n` +
               "Rules: start with a strong hook line; speak directly to the viewer; short clear sentences; " +
               "factually careful and respectful; no headings, no scene directions, no emojis, no hashtags, " +
-              "no speaker labels; write numbers as words where natural. Output only the script text.",
+              "no speaker labels; write numbers as words where natural. Output only the script text." +
+              (source
+                ? "\nUse the main ideas and facts of this transcript, but write a completely new, original script " +
+                  "in your own words: do not copy its sentences and add no facts that are not in it.\n\nTranscript:\n" +
+                  source
+                : ""),
             GEMINI_MODELS,
             [],
             100_000,
@@ -1089,7 +1137,10 @@ Deno.serve(async (req) => {
             /* keep the longer script */
           }
         }
-        await logActivity(me, "write_script", { topic: topic.slice(0, 200), length: lengthKey });
+        await logActivity(me, "write_script", {
+          topic: source ? `(from transcript) ${source.slice(0, 120)}` : topic.slice(0, 200),
+          length: lengthKey,
+        });
         return { script, words: wordCount(script) };
         });
 

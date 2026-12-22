@@ -26,6 +26,10 @@ SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
 GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
 JOB_ID = os.environ["JOB_ID"]
+# "srt:<id>" = make a subtitle (SRT) file for a transcript that is already done
+SRT_MODE = JOB_ID.startswith("srt:")
+if SRT_MODE:
+    JOB_ID = JOB_ID[4:]
 YT_COOKIES_FILE = os.environ.get("YT_COOKIES_FILE") or None
 IG_COOKIES_FILE = os.environ.get("IG_COOKIES_FILE") or os.environ.get("COOKIES_FILE") or None
 
@@ -451,9 +455,10 @@ def youtube_oembed_title(url):
     return None
 
 
-def transcribe_youtube_link(url, duration, prompt):
+def transcribe_youtube_link(url, duration, prompt, pieces=False):
     if not duration or duration <= CHUNK_SECONDS * 1.4:
-        return gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}], "[full]")
+        text = gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}], "[full]")
+        return [(0, text)] if pieces else text
     clips = []
     start = 0
     while start < duration:
@@ -476,7 +481,10 @@ def transcribe_youtube_link(url, duration, prompt):
         )
 
     with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
-        return "\n\n".join(ex.map(one, clips))
+        texts = list(ex.map(one, clips))
+    if pieces:
+        return [(st, t) for (st, _), t in zip(clips, texts)]
+    return "\n\n".join(texts)
 
 
 # A file the user uploaded in the app: url looks like upload://<bucket>/<path>
@@ -510,7 +518,7 @@ def storage_delete(url):
         log("could not delete uploaded file:", type(e).__name__)
 
 
-def transcribe_by_download(url, prompt):
+def transcribe_by_download(url, prompt, pieces=False):
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         if is_upload(url):
@@ -549,6 +557,8 @@ def transcribe_by_download(url, prompt):
 
         with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
             texts = list(ex.map(one, enumerate(parts, 1)))
+        if pieces:
+            return [(i * CHUNK_SECONDS, t) for i, t in enumerate(texts)]
         return "\n\n".join(texts)
 
 
@@ -557,8 +567,102 @@ def clean(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+# --------------------------------------------------------------------- SRT --
+SRT_PROMPT = """Make subtitles for ALL speech in this media, from start to end.
+
+Output one subtitle per line, exactly in this form and nothing else:
+[MM:SS.s --> MM:SS.s] subtitle text
+
+Rules:
+1. Text only in Hindi, in Devanagari script. Keep English words the speaker mixes in, written in Devanagari. If the speaker speaks another language, translate faithfully into simple Hindi.
+2. Each subtitle: 3 to 10 words and at most about 5 seconds; follow the natural pauses.
+3. Times are from the start of this media and must match when the words are actually spoken.
+4. Do not skip, summarize or add anything. No headings, notes or speaker names.
+{music_rule}
+If there is no speech at all, output nothing."""
+
+_T = r"(?:(\d+):)?(\d{1,2}):(\d{1,2}(?:[.,]\d+)?)"
+CUE_RE = re.compile(r"^\s*\[?\s*" + _T + r"\s*(?:-->|->|–|-)\s*" + _T + r"\s*\]?\s*[:\-]?\s*(.+?)\s*$")
+
+
+def _secs(h, m, s):
+    return int(h or 0) * 3600 + int(m) * 60 + float(s.replace(",", "."))
+
+
+def parse_cues(text, offset):
+    cues = []
+    for line in clean(text).splitlines():
+        m = CUE_RE.match(line)
+        if not m:
+            continue
+        a = _secs(m.group(1), m.group(2), m.group(3)) + offset
+        b = _secs(m.group(4), m.group(5), m.group(6)) + offset
+        words = m.group(7).strip().strip('"')
+        if words:
+            cues.append([a, max(b, a + 0.6), words])
+    return cues
+
+
+def _stamp(t):
+    ms = int(round(max(0.0, t) * 1000))
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def build_srt(cues):
+    cues.sort(key=lambda c: c[0])
+    out = []
+    for i, (a, b, words) in enumerate(cues):
+        if i + 1 < len(cues):
+            b = min(b, cues[i + 1][0] - 0.05)
+        b = max(b, a + 0.5)
+        out.append(f"{len(out) + 1}\n{_stamp(a)} --> {_stamp(b)}\n{words}\n")
+    return "\n".join(out)
+
+
+def srt_main():
+    job = sb_get_job()
+    url, platform = job["url"], job.get("platform") or "other"
+    mask(url)
+    log(f"SRT for job {JOB_ID}: {platform}")
+    sb_update(srt_status="processing")
+    try:
+        if is_upload(url):
+            raise RuntimeError("The file is no longer kept, so an SRT cannot be made for it.")
+        prompt = SRT_PROMPT.replace(
+            "{music_rule}",
+            "5. Also subtitle sung words (songs, bhajans, mantras)."
+            if job.get("include_lyrics")
+            else "5. Ignore background music and song lyrics.",
+        )
+        if platform == "youtube":
+            duration = youtube_page_info(url)[1] or youtube_duration(url) or get_info(url)[1]
+            try:
+                pieces = transcribe_youtube_link(url, duration, prompt, pieces=True)
+            except Exception as e:  # noqa: BLE001
+                log("YouTube link mode failed, trying download:", str(e)[-300:])
+                pieces = transcribe_by_download(url, prompt, pieces=True)
+        else:
+            pieces = transcribe_by_download(url, prompt, pieces=True)
+        cues = [c for off, text in pieces for c in parse_cues(text, off)]
+        log(f"{len(cues)} subtitles")
+        if not cues:
+            raise RuntimeError("No speech with timings was found for the SRT.")
+        sb_update(srt=build_srt(cues), srt_status="done")
+        log("DONE")
+        _notify(job, "SRT file ready", job.get("title") or "Your subtitle file is ready.")
+    except Exception as e:  # noqa: BLE001
+        log("FAILED:", str(e))
+        sb_update(srt_status="error")
+        sys.exit(1)
+
+
 # -------------------------------------------------------------------- main --
 def main():
+    if SRT_MODE:
+        return srt_main()
     job = sb_get_job()
     url, platform = job["url"], job.get("platform") or "other"
     mask(url)

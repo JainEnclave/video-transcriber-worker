@@ -948,6 +948,35 @@ Deno.serve(async (req) => {
         return json({ ok: true });
       }
 
+      // the video of a transcript's link with its SRT printed on the picture (shows in Download)
+      case "subtitle_video": {
+        const row = await ownedRow("transcripts", id, me, "id,url,platform,title,status,srt_status");
+        if (String(row.url).startsWith("upload://"))
+          throw new HttpError(400, "This works only for video links.");
+        if (row.srt_status !== "done") throw new HttpError(400, "Make the SRT first.");
+        const jobId = crypto.randomUUID();
+        await takeQuota(me, "download", jobId);
+        const { error } = await db.from("downloads").insert({
+          id: jobId,
+          user_id: me.userId,
+          url: `subs://${id}`,
+          platform: row.platform ?? "other",
+          kind: "video",
+          title: `(Subtitles) ${row.title ?? "Video"}`.slice(0, 300),
+        });
+        if (error) {
+          await giveBackQuota(jobId);
+          throw error;
+        }
+        await logActivity(me, "subtitle_video", { id: jobId, transcript: id });
+        const err = await dispatch(jobId, "download.yml");
+        if (err) {
+          await db.from("downloads").update({ status: "error", error: err }).eq("id", jobId);
+          return json({ error: err }, 502);
+        }
+        return json({ id: jobId });
+      }
+
       case "get_srt": {
         const row = await ownedRow("transcripts", id, me, "id,title,srt,srt_status");
         return json({ srt: row.srt ?? null, status: row.srt_status ?? null, title: row.title ?? null });

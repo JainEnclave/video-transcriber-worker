@@ -338,6 +338,19 @@ def run(cmd, timeout=3600):
     return p.stdout
 
 
+def probe_size(path):
+    """(width, height) of a video, turned the way it is shown (phone videos can be rotated)."""
+    out = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+               "stream=width,height:stream_side_data=rotation:stream_tags=rotate", "-of", "json", path])
+    st = (json.loads(out).get("streams") or [{}])[0]
+    w, h = int(st.get("width") or 1280), int(st.get("height") or 720)
+    rot = str((st.get("tags") or {}).get("rotate") or "")
+    for sd in st.get("side_data_list") or []:
+        if "rotation" in sd:
+            rot = str(sd["rotation"])
+    return (h, w) if rot.strip("-") in ("90", "270") else (w, h)
+
+
 def media_duration(path) -> float:
     out = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path])
     return float(out.strip() or 0)

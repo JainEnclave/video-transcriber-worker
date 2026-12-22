@@ -117,6 +117,65 @@ def fetch_saved(url, kind, work: Path, is_user, start=None, end=None):
     return out, {"title": row.get("title")}
 
 
+def parse_srt(text):
+    """SRT text -> [(start, end, words)]"""
+    caps = []
+    for block in text.replace("\ufeff", "").replace("\r", "").split("\n\n"):
+        lines = [x for x in block.strip().split("\n") if x.strip()]
+        for k, ln in enumerate(lines):
+            if "-->" in ln:
+                a, b = [x.strip() for x in ln.split("-->", 1)]
+                words = " ".join(lines[k + 1:]).strip()
+                if words:
+                    caps.append((T._secs(*T._TS.search(a).groups()), T._secs(*T._TS.search(b).groups()), words))
+                break
+    return caps
+
+
+def ensure_fonts():
+    """Hindi fonts for burnt-in subtitles (the download runner does not have them)."""
+    import subprocess
+
+    if subprocess.run("fc-list | grep -qi 'Noto Sans Devanagari'", shell=True).returncode == 0:
+        return
+    cmd = "sudo apt-get install -y -qq --no-install-recommends fonts-noto-core"
+    if subprocess.run(cmd, shell=True).returncode != 0:
+        subprocess.run("sudo apt-get update -qq && " + cmd, shell=True, check=True)
+
+
+def burn_subtitles(job, work: Path, is_user):
+    """subs://<transcript id>: the video of that link with its SRT printed on the picture."""
+    tid = job["url"][len("subs://"):]
+    rows = M.sb_select("transcripts", {"id": f"eq.{tid}", "select": "url,title,srt,srt_status"})
+    if not rows or not rows[0].get("srt"):
+        raise RuntimeError("The SRT of this transcript was not found. Make the SRT first.")
+    t = rows[0]
+    link = t["url"]
+    T.mask(link)
+    caps = parse_srt(t["srt"])
+    if not caps:
+        raise RuntimeError("The SRT is empty. Press 'Make SRT again' on the transcript.")
+    progress("Getting the fonts", 8)
+    ensure_fonts()
+    src, info = None, {}
+    for h in ([720, 480] if is_user else [1080]):
+        progress("Downloading the video", 20)
+        src, info = fetch(link, "video", h, work, 128)
+        progress("Printing the subtitles on the video", 55)
+        w, hgt = M.probe_size(src)
+        ass = work / "subs.ass"
+        M.write_ass(caps, w, hgt, ass, style="box" if hgt > w else "classic")
+        out = work / "with_subs.mp4"
+        rate = ["-maxrate", "1500k", "-bufsize", "3000k"] if is_user else []
+        M.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vf", f"ass={ass}", "-c:v", "libx264",
+               "-preset", "veryfast", "-crf", "23" if is_user else "21", *rate, "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", out], timeout=5400)
+        if not is_user or out.stat().st_size <= MAX_SUPABASE:
+            break
+    info = {**info, "title": t.get("title") or info.get("title")}
+    return out, info
+
+
 def friendly(msg, platform):
     m = msg.lower()
     if "48 mb" in m or "not found" in m:
@@ -143,7 +202,10 @@ def main():
         heights = [720, 480, 360] if is_user else [1080]
         src, info = None, {}
         saved = url.startswith("saved://")
-        for h in (heights[:1] if saved else heights):
+        subs = url.startswith("subs://")
+        if subs:
+            src, info = burn_subtitles(job, work, is_user)
+        for h in ([] if subs else heights[:1] if saved else heights):
             if saved:
                 src, info = fetch_saved(url, kind, work, is_user, job.get("start_sec"), job.get("end_sec"))
                 break
@@ -162,10 +224,12 @@ def main():
         title = (info.get("title") or "").strip() or None
         if saved and title and not title.startswith("(Part)"):
             title = f"(Part) {title}"
+        if subs:
+            title = f"(Subtitles) {title or 'Video'}"
         if title:
             T.mask(title)
-        dur = M.media_duration(src) if (job.get("start_sec") is not None or job.get("end_sec") is not None) \
-            else info.get("duration")
+        dur = M.media_duration(src) if (subs or saved or job.get("start_sec") is not None
+                                        or job.get("end_sec") is not None) else info.get("duration")
         ext = src.suffix.lstrip(".")
         mime = "audio/mpeg" if ext == "mp3" else "video/mp4"
 

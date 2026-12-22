@@ -479,10 +479,44 @@ def transcribe_youtube_link(url, duration, prompt):
         return "\n\n".join(ex.map(one, clips))
 
 
+# A file the user uploaded in the app: url looks like upload://<bucket>/<path>
+def is_upload(url):
+    return url.startswith("upload://")
+
+
+def _upload_parts(url):
+    bucket, _, path = url[len("upload://"):].partition("/")
+    return bucket, path
+
+
+def storage_get(url, dest: Path):
+    bucket, path = _upload_parts(url)
+    h = {k: v for k, v in _sb_headers().items() if k != "Content-Type"}
+    with requests.get(f"{SUPABASE_URL}/storage/v1/object/{bucket}/{path}", headers=h, stream=True, timeout=300) as r:
+        if r.status_code == 404:
+            raise RuntimeError("The uploaded file was not found (it may have been deleted)")
+        r.raise_for_status()
+        with open(dest, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                f.write(chunk)
+
+
+def storage_delete(url):
+    try:
+        bucket, path = _upload_parts(url)
+        requests.delete(f"{SUPABASE_URL}/storage/v1/object/{bucket}", headers=_sb_headers(),
+                        data=json.dumps({"prefixes": [path]}), timeout=60)
+    except Exception as e:  # noqa: BLE001
+        log("could not delete uploaded file:", type(e).__name__)
+
+
 def transcribe_by_download(url, prompt):
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
-        run(ytdlp_base(url) + ["-f", "bestaudio/best", "-o", str(td / "src.%(ext)s"), url], timeout=1800)
+        if is_upload(url):
+            storage_get(url, td / ("src" + (Path(url).suffix or ".bin")))
+        else:
+            run(ytdlp_base(url) + ["-f", "bestaudio/best", "-o", str(td / "src.%(ext)s"), url], timeout=1800)
         src = next(td.glob("src.*"), None)
         if not src:
             raise RuntimeError("audio download failed")
@@ -532,7 +566,9 @@ def main():
     sb_update(status="processing", error=None)
 
     try:
-        if platform == "youtube":
+        if is_upload(url):
+            title, duration = job.get("title"), None  # the file's own name, set by the app
+        elif platform == "youtube":
             title, duration = youtube_page_info(url)
             if not duration:
                 duration = youtube_duration(url)
@@ -563,6 +599,8 @@ def main():
         text = clean(text)
         sb_update(status="done", transcript=text, error=None)
         log("DONE")
+        if is_upload(url):
+            storage_delete(url)  # the uploaded file is not needed any more
         _notify(job, "Transcript ready", title or "Your Hindi transcript is ready.")
     except Exception as e:  # noqa: BLE001
         msg = str(e)

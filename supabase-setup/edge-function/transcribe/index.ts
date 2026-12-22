@@ -820,6 +820,36 @@ Deno.serve(async (req) => {
         return json({ id: jobId });
       }
 
+      // transcript from the user's own audio/video file (already uploaded with upload_url)
+      case "submit_file": {
+        const path = String(body.path ?? "");
+        const folder = ownerFolder(me);
+        const okPath = path.startsWith(`${folder}tx-`) && !path.includes("..") && /^[\w./-]+$/.test(path);
+        if (!okPath) return json({ error: "File not found, please upload again" }, 400);
+        const name = String(body.name ?? "").trim().slice(0, 200) || "My file";
+        const jobId = crypto.randomUUID();
+        await takeQuota(me, "transcript", jobId);
+        const { error } = await db.from("transcripts").insert({
+          id: jobId,
+          url: `upload://recordings/${path}`,
+          platform: "other",
+          title: name,
+          include_lyrics: body.lyrics === true,
+          user_id: me.userId,
+        });
+        if (error) {
+          await giveBackQuota(jobId);
+          throw error;
+        }
+        await logActivity(me, "transcript_file", { id: jobId, title: name });
+        const err = await dispatch(jobId);
+        if (err) {
+          await db.from("transcripts").update({ status: "error", error: err }).eq("id", jobId);
+          return json({ error: err }, 502);
+        }
+        return json({ id: jobId });
+      }
+
       case "list": {
         let q = db
           .from("transcripts")
@@ -912,6 +942,55 @@ Deno.serve(async (req) => {
         return { text: out };
         });
 
+      // ready-made post kit for social media from a transcript (id) or typed text (text)
+      case "post_kit":
+        return startAiJob(async () => {
+          const text = id
+            ? String((await ownedRow("transcripts", id, me, "id,transcript")).transcript ?? "").trim()
+            : String(body.text ?? "").trim().slice(0, 60000);
+          if (!text) throw new HttpError(400, "There is no text");
+          const language = ["hindi", "english", "hinglish"].includes(String(body.language))
+            ? String(body.language)
+            : "hindi";
+          const langRule =
+            language === "hindi"
+              ? "Write everything in simple Hindi (Devanagari script)."
+              : language === "english"
+                ? "Write everything in simple, natural English."
+                : "Write everything in Hinglish: Hindi in Roman (English) letters.";
+          const raw = clean(
+            await geminiText(
+              "From this video transcript, prepare a ready-to-use social media post kit. " +
+                langRule +
+                " Do not add facts that are not in the transcript. Return only JSON with these keys:\n" +
+                '{"titles": [3 catchy titles for YouTube, each under 70 characters], ' +
+                '"description": "a YouTube description of 3-5 short paragraphs", ' +
+                '"key_points": [4 to 7 short key points], ' +
+                '"caption": "a short Facebook/Instagram caption, 2-4 lines", ' +
+                '"hashtags": [10 to 15 relevant hashtags, each starting with #, no spaces inside]}\n\n' +
+                `TRANSCRIPT:\n${text}`,
+              FAST_MODELS,
+            ),
+          );
+          let kit: Record<string, unknown>;
+          try {
+            kit = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
+          } catch {
+            throw new Error("Gemini gave an unexpected answer. Please try again.");
+          }
+          const list = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : []);
+          await logActivity(me, "post_kit", { id: id || null, language });
+          return {
+            titles: list(kit.titles).slice(0, 5),
+            description: String(kit.description ?? "").trim(),
+            key_points: list(kit.key_points).slice(0, 10),
+            caption: String(kit.caption ?? "").trim(),
+            hashtags: list(kit.hashtags)
+              .map((h) => (h.startsWith("#") ? h : `#${h}`).replace(/\s+/g, ""))
+              .slice(0, 20),
+          };
+        });
+
       case "ai_result": {
         const job = String(body.job ?? "");
         if (!/^[0-9a-f-]{36}$/.test(job)) return json({ error: "Bad job" }, 400);
@@ -991,6 +1070,9 @@ Deno.serve(async (req) => {
         if (kind === "recording") {
           bucket = "recordings";
           path = `${folder}${crypto.randomUUID()}.${ext}`;
+        } else if (kind === "transcript_file") {
+          bucket = "recordings";
+          path = `${folder}tx-${crypto.randomUUID()}.${ext}`;
         } else if (kind === "voice_sample") {
           bucket = "voice";
           path = `${folder}sample.${ext}`;
@@ -1161,6 +1243,14 @@ Deno.serve(async (req) => {
           return json({ error: "Enter a valid link (starting with https://)" }, 400);
         }
         const kind = body.kind === "audio" ? "audio" : "video";
+        // optional part only: start / end in seconds
+        const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
+        const start = num(body.start);
+        const end = num(body.end);
+        if ((start !== null && !(start >= 0)) || (end !== null && !(end > 0)))
+          return json({ error: "Enter the times like 1:30" }, 400);
+        if (start !== null && end !== null && end <= start)
+          return json({ error: "The end time must be after the start time" }, 400);
         const jobId = crypto.randomUUID();
         await takeQuota(me, "download", jobId);
         const { error } = await db.from("downloads").insert({
@@ -1169,6 +1259,8 @@ Deno.serve(async (req) => {
           url: u.toString(),
           platform: detectPlatform(u),
           kind,
+          start_sec: start,
+          end_sec: end,
         });
         if (error) {
           await giveBackQuota(jobId);

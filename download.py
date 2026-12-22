@@ -52,12 +52,16 @@ def progress(text, pct=None):
         pass
 
 
-def fetch(url, kind, height, work: Path, audio_kbps):
-    """Download with yt-dlp. Returns (file path, info dict)."""
+def fetch(url, kind, height, work: Path, audio_kbps, start=None, end=None):
+    """Download with yt-dlp (only start..end seconds if given). Returns (file path, info dict)."""
     for f in work.glob("dl*"):
         f.unlink()
     out = str(work / "dl.%(ext)s")
     cmd = T.ytdlp_base(url) + ["--write-info-json", "-o", out]
+    if start is not None or end is not None:
+        a = f"{float(start or 0):.2f}"
+        b = f"{float(end):.2f}" if end is not None else "inf"
+        cmd += ["--download-sections", f"*{a}-{b}", "--force-keyframes-at-cuts"]
     if kind == "audio":
         cmd += ["-f", "ba/b", "-x", "--audio-format", "mp3", "--audio-quality", f"{audio_kbps}K"]
     else:
@@ -108,7 +112,8 @@ def main():
         for h in heights:
             progress("Downloading" if h == heights[0] else f"File is large, trying again at {h}p",
                      20 if h == heights[0] else 50)
-            src, info = fetch(url, kind, h, work, 128 if is_user else 192)
+            src, info = fetch(url, kind, h, work, 128 if is_user else 192,
+                              job.get("start_sec"), job.get("end_sec"))
             size = src.stat().st_size
             log(f"got {kind} {h}p: {size / 1e6:.1f} MB")
             if size <= MAX_SUPABASE or not is_user or kind == "audio":
@@ -120,7 +125,8 @@ def main():
         title = (info.get("title") or "").strip() or None
         if title:
             T.mask(title)
-        dur = info.get("duration")
+        dur = M.media_duration(src) if (job.get("start_sec") is not None or job.get("end_sec") is not None) \
+            else info.get("duration")
         ext = src.suffix.lstrip(".")
         mime = "audio/mpeg" if ext == "mp3" else "video/mp4"
 

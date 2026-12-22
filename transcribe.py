@@ -230,8 +230,17 @@ def _extract_text(data):
     if cands[0].get("finishReason") == "MAX_TOKENS":
         text += "\n[यहाँ transcript कट गया]"
     if not text:
-        raise RuntimeError("Gemini returned empty text")
+        reason = cands[0].get("finishReason") or (data.get("promptFeedback") or {}).get("blockReason") or "?"
+        raise EmptyText(reason)
     return text
+
+
+class EmptyText(RuntimeError):
+    """Gemini answered but gave no text (e.g. RECITATION for song lyrics, SAFETY, OTHER)."""
+
+    def __init__(self, reason):
+        super().__init__(f"Gemini returned empty text ({reason})")
+        self.reason = reason
 
 
 # Quick text-only jobs (planning visuals): light, fast models first
@@ -258,8 +267,9 @@ def gemini_generate(parts, label="", models=None, timeout=600):
             time.sleep(wait)
         for model in models or MODEL_CANDIDATES:
             idx = _speed_idx.get(model, 0)
+            temp = 0.2
             while idx < len(SPEED_CONFIGS):
-                cfg = {"temperature": 0.2, "maxOutputTokens": 32768, **SPEED_CONFIGS[idx]}
+                cfg = {"temperature": temp, "maxOutputTokens": 32768, **SPEED_CONFIGS[idx]}
                 body = {"contents": [{"role": "user", "parts": parts}], "generationConfig": cfg}
                 t0 = time.time()
                 try:
@@ -294,7 +304,20 @@ def gemini_generate(parts, label="", models=None, timeout=600):
                 if r.status_code != 200:
                     raise RuntimeError(f"Gemini HTTP {r.status_code}: {r.text[:600]}")
                 _speed_idx[model] = idx
-                text = _extract_text(r.json())
+                try:
+                    text = _extract_text(r.json())
+                except EmptyText as e:
+                    last_err = str(e)
+                    if temp < 0.5:  # an empty answer often comes out fine when asked once more, a bit freer
+                        log(label, f"{model}: empty answer ({e.reason}), asking again")
+                        temp = 0.8
+                        continue
+                    log(label, f"{model}: empty answer ({e.reason}) -> next model")
+                    break
+                except RuntimeError as e:
+                    last_err = f"{model}: {e}"
+                    log(label, f"{model}: no text -> next model")
+                    break
                 log(f"{label} {model} (speed cfg {idx}): {len(text)} chars in {time.time() - t0:.0f}s")
                 return text
     raise RuntimeError(last_err or "No Gemini model worked")
@@ -460,6 +483,29 @@ def youtube_oembed_title(url):
     return None
 
 
+def _keep_going(fn, n):
+    """With several pieces, one piece that fails gives a note instead of failing the whole transcript."""
+    if n <= 1:
+        return fn
+
+    def run_piece(arg):
+        try:
+            return fn(arg)
+        except Exception as e:  # noqa: BLE001
+            log("piece failed:", str(e)[:200])
+            return None
+
+    return run_piece
+
+
+def _check_pieces(texts):
+    if all(t is None for t in texts):
+        raise RuntimeError("Gemini could not write any part of this video. Please try again later.")
+    for k, t in enumerate(texts):
+        if t is None:
+            texts[k] = f"[इस हिस्से (भाग {k + 1} / {len(texts)}) का transcript नहीं बन पाया]"
+
+
 def transcribe_youtube_link(url, duration, prompt, pieces=False):
     if not duration or duration <= CHUNK_SECONDS * 1.4:
         text = gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}], "[full]")
@@ -486,7 +532,8 @@ def transcribe_youtube_link(url, duration, prompt, pieces=False):
         )
 
     with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
-        texts = list(ex.map(one, clips))
+        texts = list(ex.map(_keep_going(one, len(clips)), clips))
+    _check_pieces(texts)
     if pieces:
         return [(st, t) for (st, _), t in zip(clips, texts)]
     return "\n\n".join(texts)
@@ -561,7 +608,8 @@ def transcribe_by_download(url, prompt, pieces=False):
                 gemini_delete(f["name"])
 
         with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
-            texts = list(ex.map(one, enumerate(parts, 1)))
+            texts = list(ex.map(_keep_going(one, len(parts)), enumerate(parts, 1)))
+        _check_pieces(texts)
         if pieces:
             return [(i * CHUNK_SECONDS, t) for i, t in enumerate(texts)]
         return "\n\n".join(texts)

@@ -199,7 +199,11 @@ def main():
 
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
-        heights = [720, 480, 360] if is_user else [1080]
+        # big files go to GitHub only when the media repo is set up; without it, try smaller sizes
+        big_ok = not is_user and bool(M.GH_TOKEN and M.GH_REPO)
+        if not is_user and not big_ok:
+            log("MEDIA_TOKEN not set: files over 48 MB cannot go to GitHub, so smaller sizes will be tried")
+        heights = [1080] if big_ok else ([1080, 720, 480, 360] if not is_user else [720, 480, 360])
         src, info = None, {}
         saved = url.startswith("saved://")
         subs = url.startswith("subs://")
@@ -215,11 +219,14 @@ def main():
                               job.get("start_sec"), job.get("end_sec"))
             size = src.stat().st_size
             log(f"got {kind} {h}p: {size / 1e6:.1f} MB")
-            if size <= MAX_SUPABASE or not is_user or kind == "audio":
+            if size <= MAX_SUPABASE or big_ok or kind == "audio":
                 break
         size = src.stat().st_size
-        if is_user and size > MAX_SUPABASE:
-            raise RuntimeError("File is larger than 48 MB. Choose a shorter part or take audio only.")
+        if not big_ok and size > MAX_SUPABASE:
+            raise RuntimeError("File is larger than 48 MB even at a small size. Choose a shorter part "
+                               "(Only a part) or take audio only." if is_user else
+                               "File is larger than 48 MB even at 360p, and big files cannot be kept because "
+                               "the MEDIA_TOKEN secret is not set in GitHub. Use 'Only a part' or set MEDIA_TOKEN.")
 
         title = (info.get("title") or "").strip() or None
         if saved and title and not title.startswith("(Part)"):

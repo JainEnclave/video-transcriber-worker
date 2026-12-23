@@ -371,6 +371,12 @@ async function takeQuota(me: Me, kind: Kind, jobId: string) {
   }
 }
 
+function toBase64(bytes: Uint8Array) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
 async function giveBackQuota(jobId: string) {
   await db.from("usage").delete().eq("job_id", jobId);
 }
@@ -905,7 +911,7 @@ Deno.serve(async (req) => {
       case "list": {
         let q = db
           .from("transcripts")
-          .select("id,url,platform,title,status,error,include_lyrics,srt_status,created_at,updated_at,transcript,user_id")
+          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,created_at,updated_at,transcript,user_id")
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
@@ -1044,7 +1050,9 @@ Deno.serve(async (req) => {
           hashtags
             ? "At the end, on a new line, add 6 to 10 relevant hashtags (mix of Hindi and English words, no spaces inside a hashtag)."
             : "Do not add hashtags.",
-          "Keep it ready to paste in WhatsApp or as a social media caption: short paragraphs, no headings, no markdown, no emojis unless the original has them.",
+          !reword && length === "same" && !hashtags
+            ? "This is a faithful copy / translation: keep the layout exactly (headings, line breaks, lists, table rows with ' | ', the '--- 2 ---' page lines); no markdown signs, no emojis unless the original has them."
+            : "Keep it ready to paste in WhatsApp or as a social media caption: short paragraphs, no headings, no markdown, no emojis unless the original has them.",
           "If it is a conversation with speaker labels at the start of lines (like 'पुरुष 1:' or a name and a colon), keep it as a conversation: every turn on a new paragraph starting with the same label (translate the words पुरुष / स्त्री into the chosen language, keep real names).",
           "Do not add facts that are not in the original. Output only the final text.",
         ];
@@ -1192,6 +1200,69 @@ Deno.serve(async (req) => {
         return { script, words: wordCount(script) };
         });
 
+      // text from photos, screenshots, camera scans or a PDF; saved in History like a transcript
+      case "ocr":
+        return startAiJob(async () => {
+          const paths: string[] = (Array.isArray(body.paths) ? body.paths : []).map(String).slice(0, 10);
+          if (!paths.length) throw new HttpError(400, "Choose a photo or a PDF first");
+          const folder = ownerFolder(me);
+          for (const p of paths)
+            if (!p.startsWith(`${folder}ocr-`) || p.includes("..") || !/^[\w./-]+$/.test(p))
+              throw new HttpError(400, "File not found, please choose it again");
+          const jobId = crypto.randomUUID();
+          await takeQuota(me, "transcript", jobId);
+          try {
+            const parts: Record<string, unknown>[] = [];
+            let total = 0;
+            for (const p of paths) {
+              const { data: blob, error } = await db.storage.from("recordings").download(p);
+              if (error || !blob) throw new HttpError(400, "File not found, please choose it again");
+              const bytes = new Uint8Array(await blob.arrayBuffer());
+              total += bytes.length;
+              if (total > 18 * 1024 * 1024)
+                throw new HttpError(400, "The files are too big together (over 18 MB). Send fewer pages at a time.");
+              const ext = p.split(".").pop()!.toLowerCase();
+              const mime = ext === "pdf" ? "application/pdf" : ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
+              parts.push({ inline_data: { mime_type: mime, data: toBase64(bytes) } });
+            }
+            const raw = await geminiText(
+              "Read ALL the text in these pictures / pages (photos, screenshots, camera scans or a PDF), in order, " +
+                "exactly as written, in its own language and script. Do not translate, summarize, explain or add anything.\n" +
+                "Keep the layout: headings on their own line, a blank line between paragraphs, one item per line in lists, " +
+                "and keep line breaks of poems, addresses and bills. Write a table row by row, with ' | ' between the cells. " +
+                "Ignore buttons, icons and app menus in screenshots; keep the messages / content. " +
+                "If there are several pictures, start each one with a line like '--- 2 ---'.\n" +
+                "Answer in exactly this form:\nLANGUAGE: <the main language of the text, in English, e.g. Hindi, English, Gujarati>\n" +
+                "TEXT:\n<the text>",
+              GEMINI_MODELS,
+              parts,
+              120_000,
+            );
+            const lang = (raw.match(/^\s*LANGUAGE:\s*([^\n]+)/i)?.[1] ?? "").trim().replace(/[^\p{L} ,-]/gu, "").slice(0, 40);
+            const text = raw.replace(/^\s*LANGUAGE:[^\n]*\n/i, "").replace(/^\s*TEXT:\s*\n?/i, "").trim();
+            if (!text) throw new HttpError(422, "No text was found in these pictures.");
+            const firstLine = text.split("\n").map((l) => l.trim()).find((l) => l && !/^---/.test(l)) ?? "";
+            const { error } = await db.from("transcripts").insert({
+              id: jobId,
+              user_id: me.userId,
+              url: `ocr://${paths.length} file${paths.length > 1 ? "s" : ""}`,
+              platform: "image",
+              title: firstLine.slice(0, 90) || "Text from pictures",
+              status: "done",
+              transcript: text,
+              source_lang: lang || null,
+            });
+            if (error) throw error;
+            await logActivity(me, "ocr", { id: jobId, files: paths.length, language: lang });
+            return { id: jobId, language: lang };
+          } catch (e) {
+            await giveBackQuota(jobId);
+            throw e;
+          } finally {
+            await db.storage.from("recordings").remove(paths);
+          }
+        });
+
       case "upload_url": {
         const kind = String(body.kind ?? "");
         const ext = String(body.ext ?? "mp3").replace(/[^a-z0-9]/gi, "").slice(0, 5) || "mp3";
@@ -1203,6 +1274,9 @@ Deno.serve(async (req) => {
         } else if (kind === "scene_file") {
           bucket = "recordings";
           path = `${folder}scene-${crypto.randomUUID()}.${ext}`;
+        } else if (kind === "ocr_file") {
+          bucket = "recordings";
+          path = `${folder}ocr-${crypto.randomUUID()}.${ext}`;
         } else if (kind === "clip_file") {
           bucket = "recordings";
           path = `${folder}clip-${crypto.randomUUID()}.${ext}`;

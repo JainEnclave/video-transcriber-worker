@@ -176,6 +176,26 @@ def burn_subtitles(job, work: Path, is_user):
     return out, info
 
 
+def shrink_to_fit(src: Path, work: Path):
+    """Re-encode a video so that it fits in 48 MB (lower bitrate / height as needed)."""
+    dur = M.media_duration(src) or 0
+    if dur <= 0:
+        return src
+    kbps = int(44 * 8 * 1024 / dur) - 96  # video kbit/s that keeps the file near 44 MB
+    if kbps < 150:
+        log(f"too long to fit in 48 MB ({dur:.0f}s)")
+        return src
+    h = 720 if kbps >= 1200 else 480 if kbps >= 550 else 360
+    progress(f"File is large, making it smaller ({h}p)", 60)
+    out = work / "small.mp4"
+    M.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vf", f"scale=-2:'min({h},ih)'",
+           "-c:v", "libx264", "-preset", "veryfast", "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.3)}k",
+           "-bufsize", f"{kbps * 2}k", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k",
+           "-movflags", "+faststart", out], timeout=5400)
+    log(f"made smaller: {out.stat().st_size / 1e6:.1f} MB at {h}p, {kbps} kbit/s")
+    return out
+
+
 def friendly(msg, platform):
     m = msg.lower()
     if "48 mb" in m or "not found" in m:
@@ -222,6 +242,10 @@ def main():
             if size <= MAX_SUPABASE or big_ok or kind == "audio":
                 break
         size = src.stat().st_size
+        if not big_ok and size > MAX_SUPABASE and kind == "video":
+            # some sites (Facebook) give the same big file for every quality: make it smaller ourselves
+            src = shrink_to_fit(src, work)
+            size = src.stat().st_size
         if not big_ok and size > MAX_SUPABASE:
             raise RuntimeError("File is larger than 48 MB even at a small size. Choose a shorter part "
                                "(Only a part) or take audio only." if is_user else

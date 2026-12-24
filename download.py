@@ -404,9 +404,14 @@ def main():
         src, info = None, {}
         saved = url.startswith("saved://")
         subs = url.startswith("subs://")
-        if subs:
+        tool = bool(job.get("tool"))
+        if tool:
+            import tools
+
+            src, info = tools.run(job, work, progress, is_user)
+        elif subs:
             src, info = burn_subtitles(job, work, is_user)
-        for h in ([] if subs else heights[:1] if saved else heights):
+        for h in ([] if subs or tool else heights[:1] if saved else heights):
             if saved:
                 src, info = fetch_saved(url, kind, work, is_user, job.get("start_sec"), job.get("end_sec"))
                 break
@@ -418,11 +423,11 @@ def main():
             log(f"got {kind} {h}p: {size / 1e6:.1f} MB")
             if size <= MAX_SUPABASE or big_ok or kind == "audio":
                 break
-        if job.get("dub") and not subs:
+        if job.get("dub") and not subs and not tool:
             src = dub_media(src, kind, job["dub"], work, is_user)
             log(f"dubbed: {src.stat().st_size / 1e6:.1f} MB")
         size = src.stat().st_size
-        if not big_ok and size > MAX_SUPABASE and kind == "video":
+        if not big_ok and size > MAX_SUPABASE and kind == "video" and not tool:
             # some sites (Facebook) give the same big file for every quality: make it smaller ourselves
             src = shrink_to_fit(src, work)
             size = src.stat().st_size
@@ -433,16 +438,16 @@ def main():
                                "the MEDIA_TOKEN secret is not set in GitHub. Use 'Only a part' or set MEDIA_TOKEN.")
 
         title = (info.get("title") or "").strip() or None
-        if saved:
+        if saved or tool:
             title = job.get("title") or (f"(Part) {title}" if title else "(Part)")
         if subs:
             title = f"(Subtitles) {title or 'Video'}"
         if title:
             T.mask(title)
-        dur = M.media_duration(src) if (subs or saved or job.get("start_sec") is not None
+        dur = None if kind == "image" else M.media_duration(src) if (subs or saved or tool or job.get("start_sec") is not None
                                         or job.get("end_sec") is not None) else info.get("duration")
         ext = src.suffix.lstrip(".")
-        mime = "audio/mpeg" if ext == "mp3" else "video/mp4"
+        mime = {"mp3": "audio/mpeg", "png": "image/png", "jpg": "image/jpeg"}.get(ext, "video/mp4")
 
         progress("Saving", 85)
         if size <= MAX_SUPABASE:
@@ -456,7 +461,7 @@ def main():
         update(status="done", progress=None, progress_pct=100, storage=storage, file_path=file_path, size_bytes=size,
                duration_sec=round(float(dur), 1) if dur else None, title=(title or "")[:300] or None)
         log(f"DONE {storage} {size / 1e6:.1f} MB")
-        _notify("Download ready", (title or "Your file is ready.")[:120])
+        _notify("File ready" if tool else "Download ready", (title or "Your file is ready.")[:120])
 
 
 _owner = {"user_id": None}

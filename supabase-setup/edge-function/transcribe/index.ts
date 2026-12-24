@@ -1300,6 +1300,9 @@ Deno.serve(async (req) => {
         } else if (kind === "clip_file") {
           bucket = "recordings";
           path = `${folder}clip-${crypto.randomUUID()}.${ext}`;
+        } else if (kind === "tool_file") {
+          bucket = "recordings";
+          path = `${folder}tool-${crypto.randomUUID()}.${ext}`;
         } else if (kind === "transcript_file") {
           bucket = "recordings";
           path = `${folder}tx-${crypto.randomUUID()}.${ext}`;
@@ -1334,7 +1337,36 @@ Deno.serve(async (req) => {
           const { data: su } = await db.storage.from("voice").createSignedUrl(folder + lg.name, 3600);
           logo_url = su?.signedUrl ?? null;
         }
-        return json({ has_sample: !!f, updated_at: f?.updated_at ?? null, logo_url });
+        const { data: bk } = await db.from("app_state").select("value").eq("key", `brand:${folder}`).maybeSingle();
+        let brand: Record<string, unknown> | null = null;
+        try {
+          brand = bk?.value ? JSON.parse(String(bk.value)) : null;
+        } catch {
+          brand = null;
+        }
+        return json({ has_sample: !!f, updated_at: f?.updated_at ?? null, logo_url, brand });
+      }
+
+      // brand kit: name, mobile number, colour, end text, logo place — saved once, used everywhere
+      case "save_brand": {
+        const b = (body.brand ?? {}) as Record<string, unknown>;
+        const str = (v: unknown, n: number) => (typeof v === "string" ? v.trim().slice(0, n) : "");
+        const colour = str(b.colour, 7);
+        const brand = {
+          name: str(b.name, 60),
+          phone: str(b.phone, 20).replace(/[^0-9+ -]/g, ""),
+          colour: /^#[0-9a-fA-F]{6}$/.test(colour) ? colour : "",
+          end_text: str(b.end_text, 120),
+          tagline: str(b.tagline, 60),
+          logo_pos: LOGO_POSITIONS.includes(String(b.logo_pos)) ? String(b.logo_pos) : "",
+          add_logo: b.add_logo !== false,
+        };
+        await db.from("app_state").upsert({
+          key: `brand:${ownerFolder(me)}`,
+          value: JSON.stringify(brand),
+          updated_at: new Date().toISOString(),
+        });
+        return json({ ok: true, brand });
       }
 
       case "create_video": {
@@ -1763,11 +1795,121 @@ Deno.serve(async (req) => {
         return json({ id: jobId });
       }
 
+      // Tools that make a new file in "Downloads": compress for WhatsApp, remove photo background,
+      // join / cut / speed / music (video editor), reel from own photos.
+      case "start_tool": {
+        const t = (body.tool ?? {}) as Record<string, unknown>;
+        const type = String(t.type ?? "");
+        const mine = (v: unknown) =>
+          typeof v === "string" && !v.includes("..") && v.startsWith(`${ownerFolder(me)}tool-`);
+        const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
+        let url = `tool://${type}`;
+        let kind = "video";
+        let title = "";
+        let tool: Record<string, unknown> = { type };
+        if (type === "compress") {
+          const fromVideo = t.source === "video";
+          const table = fromVideo ? "videos" : "downloads";
+          const row = await ownedRow(table, String(t.id ?? ""), me, fromVideo ? "id,status,title" : "id,status,title,kind");
+          if (row.status !== "done") throw new HttpError(400, "The file is not ready (or has expired).");
+          if (!fromVideo && row.kind !== "video") return json({ error: "Only videos can be made smaller" }, 400);
+          const mb = Number(t.mb) === 64 ? 64 : 16;
+          url = `saved://${table}/${t.id}`;
+          tool = { type, mb };
+          title = `(WhatsApp ${mb} MB) ${row.title ?? "Video"}`;
+        } else if (type === "bg_remove") {
+          if (!mine(t.path)) return json({ error: "Upload the photo first" }, 400);
+          const bg = String(t.bg ?? "transparent");
+          if (!(bg === "transparent" || bg === "white" || bg === "blur" || /^#[0-9a-fA-F]{6}$/.test(bg)))
+            return json({ error: "Choose a background" }, 400);
+          kind = "image";
+          tool = { type, path: t.path, bg };
+          title = `(No background) ${String(t.name ?? "Photo").slice(0, 80)}`;
+        } else if (type === "edit") {
+          const parts = Array.isArray(t.parts) ? (t.parts as Record<string, unknown>[]).slice(0, 5) : [];
+          if (!parts.length) return json({ error: "Add at least one video" }, 400);
+          const clean: Record<string, unknown>[] = [];
+          for (const p of parts) {
+            const start = num(p.start);
+            const end = num(p.end);
+            if ((start !== null && !(start >= 0)) || (end !== null && !(end > 0)) || (start !== null && end !== null && end <= start))
+              return json({ error: "Check the From / To times of each video" }, 400);
+            const cuts = (Array.isArray(p.cuts) ? (p.cuts as Record<string, unknown>[]) : []).slice(0, 10).map((c) => ({
+              start: Number(c.start),
+              end: Number(c.end),
+            }));
+            if (cuts.some((c) => !(c.start >= 0) || !(c.end > c.start)))
+              return json({ error: "Check the times of the parts to remove" }, 400);
+            if (p.source === "upload") {
+              if (!mine(p.path)) return json({ error: "Upload the video first" }, 400);
+              clean.push({ src: `upload://recordings/${p.path}`, start, end, cuts });
+            } else {
+              const table = p.source === "video" ? "videos" : "downloads";
+              const row = await ownedRow(table, String(p.id ?? ""), me, "id,status,title");
+              if (row.status !== "done") throw new HttpError(400, "One of the videos is not ready (or has expired).");
+              clean.push({ src: `saved://${table}/${p.id}`, start, end, cuts });
+              if (!title) title = String(row.title ?? "");
+            }
+          }
+          const speed = Math.min(2, Math.max(0.5, Number(t.speed) || 1));
+          if (t.music !== null && t.music !== undefined && t.music !== "" && !mine(t.music))
+            return json({ error: "Upload the music first" }, 400);
+          tool = {
+            type,
+            parts: clean,
+            speed,
+            music: t.music || null,
+            music_level: ["low", "same", "only"].includes(String(t.music_level)) ? String(t.music_level) : "low",
+            vertical: t.vertical === true,
+          };
+          title = `(Edited) ${title || "Video"}`;
+        } else if (type === "photo_reel") {
+          const photos = (Array.isArray(t.photos) ? t.photos : []).slice(0, 10);
+          if (photos.length < 2 || !photos.every(mine)) return json({ error: "Upload 2 to 10 photos first" }, 400);
+          const lines = String(t.lines ?? "").trim().slice(0, 300);
+          const voice = ["none", "ai_male", "ai_female"].includes(String(t.voice)) ? String(t.voice) : "none";
+          tool = {
+            type,
+            photos,
+            lines,
+            voice,
+            music: t.music !== false,
+            seconds: Math.min(6, Math.max(2, Number(t.seconds) || 3)),
+            add_logo: t.add_logo !== false,
+            logo_pos: LOGO_POSITIONS.includes(String(t.logo_pos)) ? String(t.logo_pos) : "top_right",
+          };
+          title = `(Product reel) ${lines.split("\n")[0]?.slice(0, 80) || "Photos"}`;
+        } else return json({ error: "Unknown tool" }, 400);
+
+        const jobId = crypto.randomUUID();
+        await takeQuota(me, "download", jobId);
+        const { error } = await db.from("downloads").insert({
+          id: jobId,
+          user_id: me.userId,
+          url,
+          platform: "tool",
+          kind,
+          title: title.trim().slice(0, 300),
+          tool,
+        });
+        if (error) {
+          await giveBackQuota(jobId);
+          throw error;
+        }
+        await logActivity(me, `tool_${type}`, { id: jobId });
+        const err = await dispatch(jobId, "download.yml");
+        if (err) {
+          await db.from("downloads").update({ status: "error", error: err }).eq("id", jobId);
+          return json({ error: err }, 502);
+        }
+        return json({ id: jobId });
+      }
+
       case "list_downloads": {
         let q = db
           .from("downloads")
           .select(
-            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,dub,keep,folder,created_at,user_id",
+            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,dub,tool,keep,folder,created_at,user_id",
           )
           .order("created_at", { ascending: false })
           .limit(100);
@@ -1791,8 +1933,8 @@ Deno.serve(async (req) => {
         if (d.status !== "done" || !d.file_path) return json({ error: "File is not available" }, 400);
         await logActivity(me, "download_file", { id, title: d.title, size: d.size_bytes ?? 0 });
         if (d.storage === "github") return json({ url: d.file_path, needs_github_login: true });
-        const ext = d.file_path.split(".").pop() || (d.kind === "audio" ? "mp3" : "mp4");
-        const name = shortName(d.title, d.kind === "audio" ? "audio" : "video", id);
+        const ext = d.file_path.split(".").pop() || (d.kind === "audio" ? "mp3" : d.kind === "image" ? "png" : "mp4");
+        const name = shortName(d.title, d.kind === "audio" ? "audio" : d.kind === "image" ? "photo" : "video", id);
         const { data: s, error: e2 } = await db.storage
           .from("downloads")
           .createSignedUrl(d.file_path, 3600, { download: `${name}.${ext}` });

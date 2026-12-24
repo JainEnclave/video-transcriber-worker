@@ -61,6 +61,14 @@ jobs:
           fc-cache -f >/dev/null
           fc-list | grep -ci "Noto Sans Devanagari"
 
+      - name: Restore photo cut-out model from cache (used only by "Remove background")
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.rembg
+            ~/.u2net
+          key: rembg-isnet-general-use-v2
+
       - uses: denoland/setup-deno@v2   # JavaScript runtime yt-dlp needs for YouTube
         with:
           deno-version: v2.x

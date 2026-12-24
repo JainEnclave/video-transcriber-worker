@@ -1590,6 +1590,15 @@ Deno.serve(async (req) => {
           tagline: str(b.tagline, 60),
           logo_pos: LOGO_POSITIONS.includes(String(b.logo_pos)) ? String(b.logo_pos) : "",
           add_logo: b.add_logo !== false,
+          // names for "Wishes from": business (brand number + logo) or family (own number, no logo)
+          senders: (Array.isArray(b.senders) ? (b.senders as Record<string, unknown>[]) : [])
+            .slice(0, 30)
+            .map((x) => ({
+              name: str(x?.name, 60),
+              phone: str(x?.phone, 20).replace(/[^0-9+ -]/g, ""),
+              kind: x?.kind === "family" ? "family" : "business",
+            }))
+            .filter((x) => x.name),
         };
         await db.from("app_state").upsert({
           key: `brand:${ownerFolder(me)}`,
@@ -2093,6 +2102,37 @@ Deno.serve(async (req) => {
             vertical: t.vertical === true,
           };
           title = `(Edited) ${title || "Video"}`;
+        } else if (type === "greet") {
+          if (!mine(t.overlay)) return json({ error: "The wish picture is missing" }, 400);
+          const src = (t.source ?? {}) as Record<string, unknown>;
+          let source: Record<string, unknown>;
+          if (src.kind === "upload") {
+            if (!mine(src.path)) return json({ error: "Upload the video first" }, 400);
+            source = { kind: "upload", path: src.path };
+          } else if (src.kind === "saved") {
+            const table = src.table === "videos" ? "videos" : "downloads";
+            const row = await ownedRow(table, String(src.id ?? ""), me, "id,status");
+            if (row.status !== "done") throw new HttpError(400, "The video is not ready (or has expired).");
+            source = { kind: "saved", src: `saved://${table}/${src.id}` };
+          } else if (src.kind === "photos") {
+            const photos = (Array.isArray(src.photos) ? src.photos : []).slice(0, 10);
+            if (!photos.length || !photos.every(mine)) return json({ error: "Upload the photos first" }, 400);
+            source = { kind: "photos", photos };
+          } else {
+            const queries = (Array.isArray(src.queries) ? src.queries : [])
+              .map((q: unknown) => String(q).slice(0, 60))
+              .slice(0, 4);
+            source = { kind: "app", queries, count: Math.min(6, Math.max(2, Number(src.count) || 4)) };
+          }
+          tool = {
+            type,
+            overlay: t.overlay,
+            source,
+            music: t.music !== false,
+            keep_sound: t.keep_sound !== false,
+            seconds: Math.min(6, Math.max(2, Number(t.seconds) || 3)),
+          };
+          title = `(Greeting) ${String(t.name ?? "Wishes").slice(0, 80)}`;
         } else if (type === "photo_reel") {
           const photos = (Array.isArray(t.photos) ? t.photos : []).slice(0, 10);
           if (photos.length < 2 || !photos.every(mine)) return json({ error: "Upload 2 to 10 photos first" }, 400);

@@ -98,4 +98,7 @@ jobs:
           # files over 48 MB (admin only) go to this private repo as Releases
           MEDIA_REPO: ${{ vars.MEDIA_REPO || 'JainEnclave/video-transcriber-media' }}
           MEDIA_TOKEN: ${{ secrets.MEDIA_TOKEN }}
+          # pictures chosen by the app for greeting reels
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          FREESOUND_API_KEY: ${{ secrets.FREESOUND_API_KEY }}
         run: python download.py

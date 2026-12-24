@@ -280,6 +280,21 @@ def _compose(src: Path, W, H, dst: Path):
     return dst
 
 
+def _kenburns(frames, per, W, H, work: Path):
+    """each picture slowly zooms in / out for `per` seconds, with a short fade"""
+    clips = []
+    n = int(per * FPS)
+    for i, img in enumerate(frames):
+        z = f"min(1+0.10*on/{n},1.10)" if i % 2 == 0 else f"max(1.10-0.10*on/{n},1)"
+        out = work / f"pc{i}.mp4"
+        M.run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", img, "-vf",
+               f"scale={W * 2}:{H * 2},zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={n}:"
+               f"s={W}x{H}:fps={FPS},fade=t=in:d=0.25,fade=t=out:st={max(0, per - 0.25):.2f}:d=0.25,format=yuv420p",
+               "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", out], timeout=1200)
+        clips.append(out)
+    return clips
+
+
 def photo_reel(job, work: Path, progress, is_user):
     t = job["tool"]
     W, H = 1080, 1920
@@ -299,19 +314,11 @@ def photo_reel(job, work: Path, progress, is_user):
     total = max(sec * len(photos), vdur + 1.2)
     per = total / len(photos)
 
-    clips = []
+    frames = []
     for i, p in enumerate(photos):
         progress(f"Photo {i + 1} of {len(photos)}", 15 + int(45 * i / len(photos)))
-        img = _compose(_get_upload(p, work, f"ph{i}"), W, H, work / f"frame{i}.jpg")
-        n = int(per * FPS)
-        zoom_in = i % 2 == 0
-        z = "min(1+0.10*on/{n},1.10)".format(n=n) if zoom_in else "max(1.10-0.10*on/{n},1)".format(n=n)
-        out = work / f"pc{i}.mp4"
-        M.run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", img, "-vf",
-               f"scale={W * 2}:{H * 2},zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={n}:"
-               f"s={W}x{H}:fps={FPS},fade=t=in:d=0.25,fade=t=out:st={max(0, per - 0.25):.2f}:d=0.25,format=yuv420p",
-               "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", out], timeout=1200)
-        clips.append(out)
+        frames.append(_compose(_get_upload(p, work, f"ph{i}"), W, H, work / f"frame{i}.jpg"))
+    clips = _kenburns(frames, per, W, H, work)
     silent = work / "silent.mp4"
     M.concat_files(clips, silent, copy=True, list_name="photos.txt")
 
@@ -350,7 +357,87 @@ def photo_reel(job, work: Path, progress, is_user):
     return out, {"title": None}
 
 
-TOOLS = {"compress": compress, "bg_remove": bg_remove, "edit": edit, "photo_reel": photo_reel}
+# ------------------------------------------------------- greeting video --
+def greet(job, work: Path, progress, is_user):
+    """Festival / good-morning reel: the wish picture made (and approved) in the app is laid over
+    the user's video, the user's photos or pictures chosen by the app."""
+    t = job["tool"]
+    W, H = 1080, 1920
+    progress("Getting the wish", 5)
+    overlay = _get_upload(t["overlay"], work, "overlay")
+    src = t.get("source") or {}
+    kind = src.get("kind")
+    audio = None
+    if kind in ("upload", "saved"):
+        progress("Getting the video", 15)
+        if kind == "saved":
+            f, _ = _get_saved(src["src"], work, "in")
+        else:
+            f = _get_upload(src["path"], work, "in")
+        total = M.media_duration(f)
+        if is_user:
+            total = min(total, 60.0)
+        progress("Making it a vertical reel", 35)
+        base = work / "base.mp4"
+        has_a = _has_audio(f)
+        cmd = ["ffmpeg", "-y", "-v", "error", "-t", f"{total:.3f}", "-i", f]
+        if not has_a:
+            cmd += ["-f", "lavfi", "-t", f"{total:.3f}", "-i", "anullsrc=r=44100:cl=stereo"]
+        cmd += ["-filter_complex",
+                f"[0:v]split[a][b];[a]scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},"
+                f"boxblur=20:2[bg];[b]scale={W}:{H}:force_original_aspect_ratio=decrease[fg];"
+                f"[bg][fg]overlay=(W-w)/2:(H-h)/2,fps={FPS},format=yuv420p,setsar=1[v]",
+                "-map", "[v]", "-map", "0:a:0" if has_a else "1:a", "-c:v", "libx264", "-preset", "veryfast",
+                "-crf", "20", "-c:a", "aac", "-b:a", "160k", "-ar", "44100", "-ac", "2", "-shortest", base]
+        M.run(cmd, timeout=3000)
+        audio = "own" if t.get("keep_sound", True) else None
+    else:
+        frames = []
+        if kind == "photos":
+            for i, p in enumerate((src.get("photos") or [])[:10]):
+                progress(f"Photo {i + 1}", 15 + i * 4)
+                frames.append(_compose(_get_upload(p, work, f"ph{i}"), W, H, work / f"frame{i}.jpg"))
+        else:
+            progress("Choosing pictures", 15)
+            queries = [q for q in (src.get("queries") or []) if isinstance(q, str)][:4] or ["flowers sunrise"]
+            for i in range(int(src.get("count") or 4)):
+                dest = work / f"stock{i}.jpg"
+                if M.pick_stock_image(queries, True, dest):
+                    frames.append(_compose(dest, W, H, work / f"frame{i}.jpg"))
+            if not frames:
+                raise RuntimeError("No pictures could be found for this occasion. Use your own photos.")
+        per = float(t.get("seconds") or 3)
+        progress("Moving pictures", 40)
+        clips = _kenburns(frames, per, W, H, work)
+        base = work / "base.mp4"
+        M.concat_files(clips, base, copy=True, list_name="frames.txt")
+        total = per * len(frames)
+
+    progress("Adding the wish", 65)
+    music = M.make_music(total, work, False) if t.get("music", True) else None
+    out = work / "greeting.mp4"
+    inputs = ["-i", base, "-loop", "1", "-i", overlay]
+    fc = [f"[1:v]scale={W}:{H},format=rgba[ov];[0:v][ov]overlay=0:0:shortest=1,format=yuv420p[v]"]
+    fade = max(0.0, total - 2.0)
+    if music:
+        inputs += ["-stream_loop", "-1", "-i", music]
+        mv = 0.15 if audio == "own" else 0.45
+        fc.append(f"[2:a]volume={mv},afade=t=out:st={fade:.2f}:d=2,aresample=44100,aformat=channel_layouts=stereo[m]")
+        fc.append("[0:a][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]" if audio == "own"
+                  else "[m]anull[a]")
+        amap = ["-map", "[a]"]
+    elif audio == "own":
+        amap = ["-map", "0:a"]
+    else:
+        amap = []
+    crf = "23" if is_user else "21"
+    M.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(fc), "-map", "[v]", *amap,
+           "-t", f"{total:.3f}", "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, "-pix_fmt", "yuv420p",
+           *(["-c:a", "aac", "-b:a", "128k"] if amap else ["-an"]), "-movflags", "+faststart", out], timeout=3000)
+    return out, {"title": None}
+
+
+TOOLS = {"greet": greet, "compress": compress, "bg_remove": bg_remove, "edit": edit, "photo_reel": photo_reel}
 
 
 def run(job, work: Path, progress, is_user):

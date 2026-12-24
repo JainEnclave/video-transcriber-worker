@@ -470,7 +470,8 @@ async function cleanupIfDue() {
         .delete()
         .is("user_id", null)
         .gte("created_at", new Date(from.value).toISOString())
-        .lt("created_at", adminCutoff);
+        .lt("created_at", adminCutoff)
+        .eq("keep", false);
     }
     const { data: adl } = await db
       .from("downloads")
@@ -478,6 +479,7 @@ async function cleanupIfDue() {
       .is("user_id", null)
       .eq("status", "done")
       .eq("storage", "supabase")
+      .eq("keep", false)
       .lt("created_at", adminCutoff);
     for (const d of adl ?? []) {
       if (d.file_path) await db.storage.from("downloads").remove([d.file_path]);
@@ -925,10 +927,14 @@ Deno.serve(async (req) => {
       case "list": {
         let q = db
           .from("transcripts")
-          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,created_at,updated_at,transcript,user_id")
+          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,keep,folder,created_at,updated_at,transcript,user_id")
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
+        else {
+          if (body.kept === true) q = q.eq("keep", true);
+          if (typeof body.folder === "string" && body.folder) q = q.eq("folder", body.folder.slice(0, 40));
+        }
         // Search in title, link and the full transcript text
         const term = String(body.q ?? "")
           .replace(/[%_,()*\\"'.:]/g, " ")
@@ -1468,15 +1474,46 @@ Deno.serve(async (req) => {
         return json({ id: jobId });
       }
 
+      // admin: keep an item forever (not removed by the 3-day rule) and / or put it in a folder
+      case "set_keep": {
+        if (!me.isAdmin) throw new HttpError(403, "Only the admin can keep items");
+        const table = String(body.table ?? "");
+        if (!["transcripts", "videos", "downloads"].includes(table)) throw new HttpError(400, "Wrong item");
+        const patch: Record<string, unknown> = {};
+        if (typeof body.keep === "boolean") patch.keep = body.keep;
+        if (body.folder !== undefined) patch.folder = String(body.folder ?? "").trim().slice(0, 40) || null;
+        if (!Object.keys(patch).length) throw new HttpError(400, "Nothing to change");
+        const { data, error } = await db.from(table).update(patch).eq("id", id).select("id,status").maybeSingle();
+        if (error) throw error;
+        if (!data) throw new HttpError(404, "Not found");
+        if (patch.keep === true && data.status === "expired")
+          throw new HttpError(400, "This file has already expired and cannot be kept.");
+        return json({ ok: true });
+      }
+
+      case "list_folders": {
+        if (!me.isAdmin) return json({ folders: [] });
+        const names = new Set<string>();
+        for (const t of ["transcripts", "videos", "downloads"]) {
+          const { data } = await db.from(t).select("folder").not("folder", "is", null).limit(1000);
+          for (const r of data ?? []) if (r.folder) names.add(String(r.folder));
+        }
+        return json({ folders: [...names].sort() });
+      }
+
       case "list_videos": {
         let q = db
           .from("videos")
           .select(
-            "id,title,format,quality,voice,status,progress,progress_pct,error,storage,size_bytes,duration_sec,created_at,script,user_id,editable",
+            "id,title,format,quality,voice,status,progress,progress_pct,error,storage,size_bytes,duration_sec,keep,folder,created_at,script,user_id,editable",
           )
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
+        else {
+          if (body.kept === true) q = q.eq("keep", true);
+          if (typeof body.folder === "string" && body.folder) q = q.eq("folder", body.folder.slice(0, 40));
+        }
         const { data, error } = await q;
         if (error) throw error;
         const names = me.isAdmin ? await userNames() : {};
@@ -1730,11 +1767,15 @@ Deno.serve(async (req) => {
         let q = db
           .from("downloads")
           .select(
-            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,dub,created_at,user_id",
+            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,dub,keep,folder,created_at,user_id",
           )
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
+        else {
+          if (body.kept === true) q = q.eq("keep", true);
+          if (typeof body.folder === "string" && body.folder) q = q.eq("folder", body.folder.slice(0, 40));
+        }
         const { data, error } = await q;
         if (error) throw error;
         const names = me.isAdmin ? await userNames() : {};

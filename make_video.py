@@ -262,7 +262,7 @@ def cleanup_expired():
     user_cutoff = (now - timedelta(hours=USER_KEEP_HOURS)).isoformat()
     try:
         for v in sb_select("videos", {"select": "id,storage,video_path,recording_path", "status": "eq.done",
-                                      "user_id": "is.null", "created_at": f"lt.{cutoff}"}):
+                                      "user_id": "is.null", "keep": "is.false", "created_at": f"lt.{cutoff}"}):
             if v["storage"] == "supabase" and v["video_path"]:
                 storage_remove("videos", [v["video_path"]])
             elif v["storage"] == "github":
@@ -297,7 +297,7 @@ def cleanup_expired():
             sb_delete("downloads", d["id"])
             log("user download deleted", d["id"])
         for d in sb_select("downloads", {"select": "id,storage,file_path", "status": "eq.done",
-                                         "user_id": "is.null", "created_at": f"lt.{cutoff}"}):
+                                         "user_id": "is.null", "keep": "is.false", "created_at": f"lt.{cutoff}"}):
             if d["storage"] == "supabase" and d["file_path"]:
                 storage_remove("downloads", [d["file_path"]])
             elif d["storage"] == "github":
@@ -312,7 +312,7 @@ def cleanup_expired():
         if st and st[0].get("value"):
             start = datetime.fromisoformat(st[0]["value"].replace(" ", "T").replace("+00", "+00:00")
                                            if st[0]["value"].endswith("+00") else st[0]["value"].replace(" ", "T"))
-            for t in sb_select("transcripts", {"select": "id", "user_id": "is.null",
+            for t in sb_select("transcripts", {"select": "id", "user_id": "is.null", "keep": "is.false",
                                                "and": f"(created_at.gte.{start.isoformat()},created_at.lt.{cutoff})"}):
                 sb_delete("transcripts", t["id"])
                 log("admin transcript deleted", t["id"])

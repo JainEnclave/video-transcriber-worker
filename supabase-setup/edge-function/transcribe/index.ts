@@ -386,6 +386,20 @@ async function giveBackQuota(jobId: string) {
 // at once with a job id, finish in the background, and the app asks "ai_result" every few seconds.
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void } | undefined;
 
+/** SRT -> short "M:SS words" lines (for summaries and questions with times) */
+function srtLines(srt: string) {
+  const out: string[] = [];
+  for (const block of srt.replace(/\r/g, "").split(/\n\s*\n/)) {
+    const m = block.match(/(\d{1,2}):(\d{2}):(\d{2})[,.]\d+\s*-->/);
+    if (!m) continue;
+    const words = block.split("\n").filter((l) => l && !/-->/.test(l) && !/^\d+$/.test(l.trim())).join(" ");
+    const h = Number(m[1]);
+    const t = h ? `${h}:${m[2]}:${m[3]}` : `${Number(m[2])}:${m[3]}`;
+    out.push(`${t} ${words}`);
+  }
+  return out.join("\n").slice(0, 120000);
+}
+
 async function startAiJob(work: () => Promise<Record<string, unknown>>): Promise<Response> {
   const job = crypto.randomUUID();
   const key = `ai:${job}`;
@@ -927,7 +941,7 @@ Deno.serve(async (req) => {
       case "list": {
         let q = db
           .from("transcripts")
-          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,keep,folder,created_at,updated_at,transcript,user_id")
+          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,keep,folder,summary,watch_id,created_at,updated_at,transcript,user_id")
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
@@ -1087,6 +1101,140 @@ Deno.serve(async (req) => {
         });
 
       // ready-made post kit for social media from a transcript (id) or typed text (text)
+      // ---- YouTube channel watch (admin) ----
+      case "list_watches": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const { data, error } = await db.from("watches").select("*").order("created_at", { ascending: true });
+        if (error) throw error;
+        return json({ items: data ?? [] });
+      }
+
+      case "add_watch": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const raw = String(body.url ?? "").trim();
+        let channelId = raw.match(/(UC[\w-]{22})/)?.[1] ?? null;
+        let title: string | null = null;
+        if (!channelId) {
+          let u: URL;
+          try {
+            u = new URL(raw.startsWith("@") ? `https://www.youtube.com/${raw}` : raw);
+          } catch {
+            return json({ error: "Paste the channel link, like https://www.youtube.com/@name" }, 400);
+          }
+          if (!/(^|\.)youtube\.com$|^youtu\.be$/.test(u.hostname))
+            return json({ error: "Only YouTube channels can be watched" }, 400);
+          const page = await fetch(u.toString(), {
+            headers: { "User-Agent": "Mozilla/5.0", "Accept-Language": "en", Cookie: "CONSENT=YES+1" },
+          }).then((r) => r.text()).catch(() => "");
+          channelId =
+            page.match(/"externalId":"(UC[\w-]{22})"/)?.[1] ??
+            page.match(/itemprop="channelId" content="(UC[\w-]{22})"/)?.[1] ??
+            page.match(/"channelId":"(UC[\w-]{22})"/)?.[1] ??
+            null;
+          if (!channelId) return json({ error: "Could not find this channel. Paste the channel's own link." }, 400);
+        }
+        const feed = await fetch(`https://www.youtube.com/feeds/videos.xml?channel_id=${channelId}`)
+          .then((r) => (r.ok ? r.text() : ""))
+          .catch(() => "");
+        if (!feed) return json({ error: "This channel could not be read. Check the link." }, 400);
+        title = feed.match(/<title>([^<]*)<\/title>/)?.[1]?.replace(/&amp;/g, "&") ?? null;
+        const last = feed.match(/<yt:videoId>([\w-]+)<\/yt:videoId>/)?.[1] ?? null;
+        const { error } = await db.from("watches").upsert(
+          { channel_id: channelId, title, channel_url: raw.slice(0, 300), last_video_id: last, active: true,
+            last_checked: new Date().toISOString() },
+          { onConflict: "channel_id" },
+        );
+        if (error) throw error;
+        await logActivity(me, "watch_add", { title });
+        return json({ ok: true, title });
+      }
+
+      case "set_watch": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        if (body.remove === true) {
+          const { error } = await db.from("watches").delete().eq("id", id);
+          if (error) throw error;
+        } else {
+          const { error } = await db.from("watches").update({ active: body.active === true }).eq("id", id);
+          if (error) throw error;
+        }
+        return json({ ok: true });
+      }
+
+      // Summary, key points and chapters (with times when the SRT is made) of a transcript
+      case "summary":
+        return startAiJob(async () => {
+          const row = await ownedRow("transcripts", id, me, "id,title,transcript,srt,srt_status");
+          const text = String(row.transcript ?? "").trim();
+          if (!text) throw new HttpError(400, "There is no text");
+          const timed = row.srt_status === "done" && row.srt ? srtLines(String(row.srt)) : "";
+          const language = [...VIDEO_LANGS, "hinglish"].includes(String(body.language)) ? String(body.language) : "hindi";
+          const langRule =
+            language === "hinglish"
+              ? "Write in Hinglish: Hindi in Roman (English) letters."
+              : `Write in ${LANG_NAMES[language]}.`;
+          const raw = clean(
+            await geminiText(
+              "Read this video transcript and summarise it. " + langRule +
+                " Use only what is said; add nothing. Return only JSON:\n" +
+                '{"summary": "the gist in 4-6 sentences", "key_points": [5 to 10 short key points]' +
+                (timed
+                  ? ', "chapters": [{"t": "M:SS or H:MM:SS when the topic starts", "title": "short chapter title"}] ' +
+                    "(4 to 12 chapters, the first at 0:00, times taken from the timed text)"
+                  : "") +
+                "}\n\n" +
+                (timed ? `TIMED TEXT (time then words):\n${timed}` : `TRANSCRIPT:\n${text}`),
+              GEMINI_MODELS,
+            ),
+          );
+          let r: Record<string, unknown>;
+          try {
+            r = JSON.parse(raw.slice(raw.indexOf("{"), raw.lastIndexOf("}") + 1));
+          } catch {
+            throw new Error("Gemini gave an unexpected answer. Please try again.");
+          }
+          const list = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : []);
+          const chapters = (Array.isArray(r.chapters) ? r.chapters : [])
+            .map((c: Record<string, unknown>) => ({ t: String(c?.t ?? "").trim(), title: String(c?.title ?? "").trim() }))
+            .filter((c: { t: string; title: string }) => /^\d{1,2}(:\d{2}){1,2}$/.test(c.t) && c.title)
+            .slice(0, 20);
+          await logActivity(me, "summary", { id });
+          return {
+            summary: String(r.summary ?? "").trim(),
+            key_points: list(r.key_points).slice(0, 12),
+            chapters,
+            has_times: !!timed,
+          };
+        });
+
+      // Ask a question about one transcript: the answer comes only from what is said in it
+      case "ask":
+        return startAiJob(async () => {
+          const row = await ownedRow("transcripts", id, me, "id,transcript,srt,srt_status");
+          const text = String(row.transcript ?? "").trim();
+          if (!text) throw new HttpError(400, "There is no text");
+          const q = String(body.question ?? "").trim().slice(0, 500);
+          if (!q) throw new HttpError(400, "Write a question");
+          const timed = row.srt_status === "done" && row.srt ? srtLines(String(row.srt)) : "";
+          const hist = (Array.isArray(body.history) ? body.history : [])
+            .slice(-6)
+            .map((h: Record<string, unknown>) => `Q: ${String(h?.q ?? "").slice(0, 300)}\nA: ${String(h?.a ?? "").slice(0, 800)}`)
+            .join("\n");
+          const answer = await geminiText(
+            "Answer the question using ONLY this video's transcript. Answer in the same language and script as the " +
+              "question (Hindi question -> Hindi answer). Be short and clear. If the transcript does not say it, " +
+              'say so plainly (for example "इस वीडियो में इसके बारे में नहीं बताया गया है।"). ' +
+              (timed ? "Where it helps, mention the time (M:SS) where it is said. " : "") +
+              "\n\n" +
+              (timed ? `TIMED TEXT:\n${timed}` : `TRANSCRIPT:\n${text}`) +
+              (hist ? `\n\nEARLIER QUESTIONS:\n${hist}` : "") +
+              `\n\nQUESTION: ${q}`,
+            FAST_MODELS,
+          );
+          await logActivity(me, "ask", { id });
+          return { answer: clean(answer).trim() };
+        });
+
       case "post_kit":
         return startAiJob(async () => {
           const text = id

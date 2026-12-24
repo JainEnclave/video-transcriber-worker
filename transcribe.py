@@ -875,13 +875,36 @@ def main():
         log("DONE")
         if is_upload(url):
             storage_delete(url)  # the uploaded file is not needed any more
-        _notify(job, "Transcript ready", title or "Your Hindi transcript is ready.")
+        if job.get("watch_id"):
+            # a new video of a watched channel: add a short summary and say what it is about
+            gist = watch_summary(text)
+            _notify(job, "New video: " + (title or "YouTube")[:60], (gist or "Transcript ready.")[:160])
+        else:
+            _notify(job, "Transcript ready", title or "Your Hindi transcript is ready.")
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         log("FAILED:", msg)
         sb_update(status="error", error=friendly_error(msg, platform))
         _notify(job, "Transcript failed", friendly_error(msg, platform)[:120])
         sys.exit(1)
+
+
+def watch_summary(text):
+    """Short summary + key points, saved with the transcript (for channel-watch videos)."""
+    try:
+        prompt = ("Summarise this video transcript in Hindi (Devanagari). Use only what is said. Return only JSON: "
+                  '{"summary": "the gist in 3-5 sentences", "key_points": [4 to 8 short key points]}\n\n'
+                  f"TRANSCRIPT:\n{text[:100000]}")
+        raw = gemini_generate([{"text": prompt}], "[summary]", timeout=180)
+        raw = re.sub(r"^```[a-z]*\s*|\s*```$", "", raw.strip())
+        data = json.loads(raw[raw.index("{"): raw.rindex("}") + 1])
+        summary = {"summary": str(data.get("summary", "")).strip(),
+                   "key_points": [str(x).strip() for x in data.get("key_points", []) if str(x).strip()][:10]}
+        sb_update(summary=summary)
+        return summary["summary"]
+    except Exception as e:  # noqa: BLE001
+        log("summary skipped:", type(e).__name__)
+        return ""
 
 
 def _notify(job, title, body):

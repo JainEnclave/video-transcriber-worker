@@ -433,8 +433,8 @@ def main():
                                "the MEDIA_TOKEN secret is not set in GitHub. Use 'Only a part' or set MEDIA_TOKEN.")
 
         title = (info.get("title") or "").strip() or None
-        if saved and title and not title.startswith("(Part)"):
-            title = f"(Part) {title}"
+        if saved:
+            title = job.get("title") or (f"(Part) {title}" if title else "(Part)")
         if subs:
             title = f"(Subtitles) {title or 'Video'}"
         if title:

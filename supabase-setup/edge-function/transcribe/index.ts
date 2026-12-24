@@ -516,6 +516,20 @@ function shortName(title: string | null | undefined, fallback: string, id: strin
   return `${words || fallback}-${id.slice(0, 4)}`;
 }
 
+/** body.dub -> the stored options, or null; throws 400 for a wrong language */
+function dubOptions(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== "object") return null;
+  const d = raw as Record<string, unknown>;
+  const language = String(d.language ?? "");
+  if (![...VIDEO_LANGS, "hinglish"].includes(language)) throw new HttpError(400, "Choose the language");
+  return {
+    language,
+    voice: ["male", "female"].includes(String(d.voice)) ? String(d.voice) : "auto",
+    original: d.original === "off" ? "off" : "low",
+    subtitles: d.subtitles === true,
+  };
+}
+
 const LOGO_POSITIONS = ["top_right", "top_left", "bottom_right", "bottom_left", "center", "moving"];
 
 async function ownedRow(table: "transcripts" | "videos" | "downloads", id: string, me: Me, cols = "*") {
@@ -1633,19 +1647,7 @@ Deno.serve(async (req) => {
         }
         const kind = body.kind === "audio" ? "audio" : "video";
         // optional: the voice translated into another language (dubbed video)
-        let dub: Record<string, unknown> | null = null;
-        if (body.dub && typeof body.dub === "object") {
-          const d = body.dub as Record<string, unknown>;
-          const language = String(d.language ?? "");
-          if (![...VIDEO_LANGS, "hinglish"].includes(language))
-            return json({ error: "Choose the language" }, 400);
-          dub = {
-            language,
-            voice: ["male", "female"].includes(String(d.voice)) ? String(d.voice) : "auto",
-            original: d.original === "off" ? "off" : "low",
-            subtitles: d.subtitles === true,
-          };
-        }
+        const dub = dubOptions(body.dub);
         // optional part only: start / end in seconds
         const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
         const start = num(body.start);
@@ -1696,7 +1698,8 @@ Deno.serve(async (req) => {
         const end = num(body.end);
         if ((start !== null && !(start >= 0)) || (end !== null && !(end > 0)))
           return json({ error: "Enter the times like 1:30" }, 400);
-        if (start === null && end === null) return json({ error: "Enter From and / or To" }, 400);
+        const dub = dubOptions(body.dub);
+        if (start === null && end === null && !dub) return json({ error: "Enter From and / or To" }, 400);
         if (start !== null && end !== null && end <= start)
           return json({ error: "The end time must be after the start time" }, 400);
         const jobId = crypto.randomUUID();
@@ -1708,7 +1711,10 @@ Deno.serve(async (req) => {
           kind: fromVideo ? "video" : row.kind === "audio" ? "audio" : "video",
           start_sec: start,
           end_sec: end,
-          title: row.title ? `(Part) ${String(row.title)}`.slice(0, 300) : "(Part)",
+          title: `${dub && start === null && end === null ? `(${String(dub.language).charAt(0).toUpperCase()}${String(dub.language).slice(1)})` : "(Part)"} ${String(row.title ?? "")}`
+            .trim()
+            .slice(0, 300),
+          ...(dub ? { dub } : {}),
         });
         if (error) throw error;
         await logActivity(me, "save_part", { id: jobId, from: table, source_id: id, start, end });

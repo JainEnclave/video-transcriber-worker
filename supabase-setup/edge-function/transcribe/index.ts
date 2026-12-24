@@ -941,7 +941,7 @@ Deno.serve(async (req) => {
       case "list": {
         let q = db
           .from("transcripts")
-          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,keep,folder,summary,watch_id,created_at,updated_at,transcript,user_id")
+          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,keep,folder,backed_up_at,summary,watch_id,created_at,updated_at,transcript,user_id")
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
@@ -1101,6 +1101,88 @@ Deno.serve(async (req) => {
         });
 
       // ready-made post kit for social media from a transcript (id) or typed text (text)
+      // ---- Posts to Facebook Page / Instagram (admin) ----
+      case "create_post": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const table = body.source === "video" ? "videos" : "downloads";
+        const row = await ownedRow(table, id, me, "id,status");
+        if (row.status !== "done") return json({ error: "The file is not ready (or has expired)." }, 400);
+        const targets = (Array.isArray(body.targets) ? body.targets : [])
+          .map(String)
+          .filter((t: string) => t === "facebook" || t === "instagram");
+        if (!targets.length) return json({ error: "Choose Facebook and / or Instagram" }, 400);
+        const when = body.at ? new Date(String(body.at)) : new Date();
+        if (Number.isNaN(when.getTime())) return json({ error: "Choose a proper date and time" }, 400);
+        if (when.getTime() > Date.now() + 60 * 24 * 3600 * 1000)
+          return json({ error: "A post can be planned up to 60 days ahead" }, 400);
+        const later = when.getTime() > Date.now() + 2 * 60 * 1000;
+        const postId = crypto.randomUUID();
+        const { error } = await db.from("posts").insert({
+          id: postId,
+          media_table: table,
+          media_id: id,
+          targets: [...new Set(targets)],
+          caption: String(body.caption ?? "").slice(0, 2200),
+          scheduled_at: when.toISOString(),
+        });
+        if (error) throw error;
+        if (later) {
+          // keep the file until it is posted
+          await db.from(table).update({ keep: true }).eq("id", id);
+        } else {
+          const err = await dispatch(postId, "publish.yml");
+          if (err) {
+            await db.from("posts").update({ status: "error", error: err }).eq("id", postId);
+            return json({ error: err }, 502);
+          }
+        }
+        await logActivity(me, "post_create", { id: postId, targets, later });
+        return json({ id: postId, later });
+      }
+
+      case "list_posts": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const { data, error } = await db
+          .from("posts")
+          .select("*")
+          .order("scheduled_at", { ascending: false })
+          .limit(50);
+        if (error) throw error;
+        const titles: Record<string, string> = {};
+        for (const t of ["videos", "downloads"] as const) {
+          const ids = (data ?? []).filter((p) => p.media_table === t).map((p) => p.media_id);
+          if (ids.length) {
+            const { data: rows } = await db.from(t).select("id,title").in("id", ids);
+            for (const r of rows ?? []) titles[r.id] = r.title ?? "";
+          }
+        }
+        return json({ items: (data ?? []).map((p) => ({ ...p, title: titles[p.media_id] ?? null })) });
+      }
+
+      case "delete_post": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const { error } = await db.from("posts").delete().eq("id", id).neq("status", "posting");
+        if (error) throw error;
+        return json({ ok: true });
+      }
+
+      case "retry_post": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        await db.from("posts").update({ status: "pending", error: null }).eq("id", id).eq("status", "error");
+        const err = await dispatch(id, "publish.yml");
+        if (err) return json({ error: err }, 502);
+        return json({ ok: true });
+      }
+
+      // ---- Google Drive backup of kept items (admin) ----
+      case "backup_now": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const err = await dispatch("now", "backup.yml");
+        if (err) return json({ error: err }, 502);
+        await logActivity(me, "backup_now", {});
+        return json({ ok: true });
+      }
+
       // ---- YouTube channel watch (admin) ----
       case "list_watches": {
         if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
@@ -1685,7 +1767,7 @@ Deno.serve(async (req) => {
         let q = db
           .from("videos")
           .select(
-            "id,title,format,quality,voice,status,progress,progress_pct,error,storage,size_bytes,duration_sec,keep,folder,created_at,script,user_id,editable",
+            "id,title,format,quality,voice,status,progress,progress_pct,error,storage,size_bytes,duration_sec,keep,folder,backed_up_at,created_at,script,user_id,editable",
           )
           .order("created_at", { ascending: false })
           .limit(100);
@@ -2057,7 +2139,7 @@ Deno.serve(async (req) => {
         let q = db
           .from("downloads")
           .select(
-            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,dub,tool,keep,folder,created_at,user_id",
+            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,dub,tool,keep,folder,backed_up_at,created_at,user_id",
           )
           .order("created_at", { ascending: false })
           .limit(100);

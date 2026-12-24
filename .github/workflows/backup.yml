@@ -1,0 +1,40 @@
+name: Google Drive backup
+
+# Once a day (and on "Back up now" in the app): kept (⭐) items of the admin go to Google Drive.
+on:
+  schedule:
+    - cron: "23 21 * * *"   # 02:53 India time
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "not used"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: pip install --quiet requests
+
+      - name: Back up
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          MEDIA_REPO: ${{ vars.MEDIA_REPO || 'JainEnclave/video-transcriber-media' }}
+          MEDIA_TOKEN: ${{ secrets.MEDIA_TOKEN }}
+          GDRIVE_CLIENT_ID: ${{ secrets.GDRIVE_CLIENT_ID }}
+          GDRIVE_CLIENT_SECRET: ${{ secrets.GDRIVE_CLIENT_SECRET }}
+          GDRIVE_REFRESH_TOKEN: ${{ secrets.GDRIVE_REFRESH_TOKEN }}
+        run: python backup.py

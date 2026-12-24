@@ -338,6 +338,13 @@ def run(cmd, timeout=3600):
     return p.stdout
 
 
+def run_bytes(cmd, timeout=3600):
+    p = subprocess.run([str(c) for c in cmd], capture_output=True, timeout=timeout)
+    if p.returncode != 0:
+        raise RuntimeError(f"{cmd[0]} failed: {p.stderr.decode(errors='replace')[-800:]}")
+    return p.stdout
+
+
 def probe_size(path):
     """(width, height) of a video, turned the way it is shown (phone videos can be rotated)."""
     out = run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",

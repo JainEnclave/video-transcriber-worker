@@ -196,6 +196,183 @@ def shrink_to_fit(src: Path, work: Path):
     return out
 
 
+# ------------------------------------------------------------- dubbing --
+# job["dub"] = {"language": "hindi" | "hinglish" | "english" | ..., "voice": "auto"|"male"|"female",
+#               "original": "low"|"off", "subtitles": bool}
+LANG_TEXT = {
+    "hindi": "Hindi, in Devanagari script",
+    "hinglish": ("Hinglish: everyday spoken Hindi mixed with the common English words people really use, "
+                 "written in Devanagari script (English words too), so a Hindi voice can read it"),
+    "english": "simple Indian English",
+    "marathi": "Marathi", "gujarati": "Gujarati", "bengali": "Bengali", "tamil": "Tamil",
+    "telugu": "Telugu", "kannada": "Kannada", "malayalam": "Malayalam", "urdu": "Urdu, in Urdu script",
+}
+
+DUB_PROMPT = """You are dubbing this media into {lang}.
+Listen to ALL the speech from start to end and split it into short segments: one sentence or phrase each,
+2 to 10 seconds long, following the natural pauses. For every segment give:
+- "s": the start time and "e": the end time of the original speech (MM:SS.s, from the start of this media)
+- "g": the speaker's voice, "M" for a man or "F" for a woman
+- "t": the meaning of what is said, translated into {lang}. Speak it the way a native speaker would say it,
+  natural and simple. It must be possible to say it in about the same time as the original, so keep it short.
+  If the speech is already in this language, write it as it is.
+Ignore music and singing unless they carry important words. Do not add anything that is not said.
+Answer ONLY with a JSON array like:
+[{{"s": "00:01.2", "e": "00:04.8", "g": "M", "t": "..."}}]"""
+
+DUB_CHUNK = 600  # seconds of audio per Gemini call
+
+
+def _dub_segments(src: Path, work: Path, language):
+    """[(start, end, gender, text)] for the whole media, translated."""
+    total = M.media_duration(src)
+    audio = work / "dub_audio.mp3"
+    M.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k", audio])
+    prompt = DUB_PROMPT.format(lang=LANG_TEXT.get(language, language))
+    starts = list(range(0, int(total) + 1, DUB_CHUNK)) if total > DUB_CHUNK * 1.3 else [0]
+    segs = []
+    for k, off in enumerate(starts):
+        part = audio
+        if len(starts) > 1:
+            part = work / f"dub_part{k}.mp3"
+            M.run(["ffmpeg", "-y", "-v", "error", "-ss", str(off), "-t", str(DUB_CHUNK), "-i", audio, "-c", "copy", part])
+        progress(f"Translating the speech ({k + 1} of {len(starts)})", 30 + int(25 * k / len(starts)))
+        f = T.gemini_upload(part, "audio/mpeg")
+        try:
+            raw = T.gemini_generate([{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}},
+                                     {"text": prompt}], f"[dub {k + 1}]")
+        finally:
+            T.gemini_delete(f["name"])
+        items = M.parse_json(raw)
+        if isinstance(items, dict):
+            items = items.get("segments") or []
+        for it in items or []:
+            try:
+                a = T._secs(*T._TS.search(str(it["s"])).groups()) + off
+                b = T._secs(*T._TS.search(str(it["e"])).groups()) + off
+            except Exception:  # noqa: BLE001
+                continue
+            text = str(it.get("t") or "").strip()
+            if text and b > a:
+                segs.append((a, b, "F" if str(it.get("g", "M")).upper().startswith("F") else "M", text))
+    segs.sort(key=lambda x: x[0])
+    if not segs:
+        raise RuntimeError("No speech was found to translate in this video.")
+    log(f"dub: {len(segs)} segments")
+    return segs
+
+
+def _pcm(path: Path, rate=24000):
+    """any audio file -> raw 16-bit mono samples"""
+    return M.run_bytes(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le", "-ac", "1", "-ar", str(rate), "-"])
+
+
+def _speak_fit(text, voice, slot, work: Path, i):
+    """the sentence as speech that fits in `slot` seconds (faster voice if needed)"""
+    mp3 = work / f"d{i}.mp3"
+    M.tts_ai(text, voice, mp3)
+    dur = M.media_duration(mp3)
+    if dur > slot * 1.05:
+        rate = min(60, int((dur / slot - 1) * 100) + 5)
+        M.tts_ai(text, voice, mp3, f"+{rate}%")
+        dur = M.media_duration(mp3)
+    pcm = _pcm(mp3)
+    if dur > slot * 1.05:  # still long: squeeze a little more (at most 1.25x)
+        tempo = min(1.25, dur / slot)
+        out = work / f"d{i}_t.wav"
+        M.run(["ffmpeg", "-y", "-v", "error", "-i", mp3, "-filter:a", f"atempo={tempo:.3f}", "-ac", "1", "-ar", "24000", out])
+        pcm = _pcm(out)
+    return pcm
+
+
+def dub_media(src: Path, kind, dub, work: Path, is_user):
+    """The video / audio with the speech replaced by an AI voice in the chosen language."""
+    import wave
+
+    language = dub.get("language") or "hindi"
+    voices = M.LANGS.get("hindi" if language == "hinglish" else language) or M.LANGS["hindi"]
+    total = M.media_duration(src)
+    limit = 10 * 60 if is_user else 60 * 60
+    if total > limit:
+        raise RuntimeError(f"For a translated video, up to {limit // 60} minutes. Use 'Only a part'.")
+    segs = _dub_segments(src, work, language)
+
+    rate = 24000
+    canvas = bytearray(int((total + 2) * rate) * 2)
+    cursor = 0  # sample where the last piece ended (pieces never overlap)
+    caps = []
+    for i, (a, b, g, text) in enumerate(segs):
+        if i % 5 == 0:
+            progress(f"Making the new voice ({i + 1} of {len(segs)})", 55 + int(30 * i / len(segs)))
+        nxt = segs[i + 1][0] if i + 1 < len(segs) else total
+        slot = max(0.6, max(b, nxt - 0.1) - a)  # it may use the pause before the next sentence
+        choice = dub.get("voice") or "auto"
+        gender = g if choice == "auto" else ("F" if choice == "female" else "M")
+        voice = voices[1] if gender == "F" else voices[0]
+        try:
+            pcm = _speak_fit(text, voice, slot, work, i)
+        except Exception as e:  # noqa: BLE001
+            log(f"dub: sentence {i + 1} skipped ({type(e).__name__})")
+            continue
+        start = max(int(a * rate) * 2, cursor)
+        end = min(len(canvas), start + len(pcm))
+        canvas[start:end] = pcm[: end - start]
+        cursor = end
+        caps.append((start / 2 / rate, end / 2 / rate, text))
+    voice_wav = work / "dub_voice.wav"
+    with wave.open(str(voice_wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(canvas))
+
+    progress("Putting the new voice on the video", 88)
+    bg = 0.0 if dub.get("original") == "off" else 0.12
+    has_audio = bool(M.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                            "-of", "csv=p=0", src]).strip())
+    if bg > 0 and has_audio:
+        mix = f"[0:a]volume={bg}[o];[1:a]volume=1.0[v];[o][v]amix=inputs=2:duration=longest:normalize=0[a]"
+    else:
+        mix = "[1:a]anull[a]"
+    if kind == "audio":
+        out = work / "dubbed.mp3"
+        M.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-i", voice_wav, "-filter_complex", mix, "-map", "[a]",
+               "-t", f"{total:.2f}", "-c:a", "libmp3lame", "-b:a", "128k" if is_user else "192k", out], timeout=3600)
+        return out
+    out = work / "dubbed.mp4"
+    vcodec = ["-c:v", "copy"]
+    vf = []
+    if dub.get("subtitles") and caps:
+        ensure_fonts()
+        w, h = M.probe_size(src)
+        ass = work / "dub.ass"
+        font = (M.LANGS.get("hindi" if language == "hinglish" else language) or M.LANGS["hindi"])[2]
+        M.write_ass([(a, b, " ".join(t.split())) for a, b, t in _short_caps(caps)], w, h, ass,
+                    style="box" if h > w else "classic", font=font)
+        vf = ["-vf", f"ass={ass}"]
+        vcodec = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23" if is_user else "21", "-pix_fmt", "yuv420p"]
+    M.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-i", voice_wav, "-filter_complex", mix,
+           "-map", "0:v:0", "-map", "[a]", *vf, *vcodec, "-c:a", "aac", "-b:a", "128k",
+           "-t", f"{total:.2f}", "-movflags", "+faststart", out], timeout=5400)
+    return out
+
+
+def _short_caps(caps, max_words=7):
+    out = []
+    for a, b, t in caps:
+        ws = t.split()
+        n = max(1, -(-len(ws) // max_words))
+        size = -(-len(ws) // n)
+        chunks = [" ".join(ws[k:k + size]) for k in range(0, len(ws), size)]
+        weights = [len(c) + 2 for c in chunks]
+        tot, x = sum(weights), a
+        for c, wgt in zip(chunks, weights):
+            d = (b - a) * wgt / tot
+            out.append((x, x + d, c))
+            x += d
+    return out
+
+
 def friendly(msg, platform):
     m = msg.lower()
     if "48 mb" in m or "not found" in m:
@@ -241,6 +418,9 @@ def main():
             log(f"got {kind} {h}p: {size / 1e6:.1f} MB")
             if size <= MAX_SUPABASE or big_ok or kind == "audio":
                 break
+        if job.get("dub") and not subs:
+            src = dub_media(src, kind, job["dub"], work, is_user)
+            log(f"dubbed: {src.stat().st_size / 1e6:.1f} MB")
         size = src.stat().st_size
         if not big_ok and size > MAX_SUPABASE and kind == "video":
             # some sites (Facebook) give the same big file for every quality: make it smaller ourselves

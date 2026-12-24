@@ -1632,6 +1632,20 @@ Deno.serve(async (req) => {
           return json({ error: "Enter a valid link (starting with https://)" }, 400);
         }
         const kind = body.kind === "audio" ? "audio" : "video";
+        // optional: the voice translated into another language (dubbed video)
+        let dub: Record<string, unknown> | null = null;
+        if (body.dub && typeof body.dub === "object") {
+          const d = body.dub as Record<string, unknown>;
+          const language = String(d.language ?? "");
+          if (![...VIDEO_LANGS, "hinglish"].includes(language))
+            return json({ error: "Choose the language" }, 400);
+          dub = {
+            language,
+            voice: ["male", "female"].includes(String(d.voice)) ? String(d.voice) : "auto",
+            original: d.original === "off" ? "off" : "low",
+            subtitles: d.subtitles === true,
+          };
+        }
         // optional part only: start / end in seconds
         const num = (v: unknown) => (v === null || v === undefined || v === "" ? null : Number(v));
         const start = num(body.start);
@@ -1650,12 +1664,19 @@ Deno.serve(async (req) => {
           kind,
           start_sec: start,
           end_sec: end,
+          ...(dub ? { dub } : {}),
         });
         if (error) {
           await giveBackQuota(jobId);
           throw error;
         }
-        await logActivity(me, "download_submit", { id: jobId, platform: detectPlatform(u), url: u.toString(), kind });
+        await logActivity(me, dub ? "download_dub" : "download_submit", {
+          id: jobId,
+          platform: detectPlatform(u),
+          url: u.toString(),
+          kind,
+          ...(dub ? { language: dub.language } : {}),
+        });
         const err = await dispatch(jobId, "download.yml");
         if (err) {
           await db.from("downloads").update({ status: "error", error: err }).eq("id", jobId);
@@ -1703,7 +1724,7 @@ Deno.serve(async (req) => {
         let q = db
           .from("downloads")
           .select(
-            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,created_at,user_id",
+            "id,url,platform,kind,status,progress,progress_pct,error,title,storage,size_bytes,duration_sec,start_sec,end_sec,dub,created_at,user_id",
           )
           .order("created_at", { ascending: false })
           .limit(100);

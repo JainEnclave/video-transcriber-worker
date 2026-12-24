@@ -240,7 +240,7 @@ def _dub_segments(src: Path, work: Path, language):
         f = T.gemini_upload(part, "audio/mpeg")
         try:
             raw = T.gemini_generate([{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}},
-                                     {"text": prompt}], f"[dub {k + 1}]")
+                                     {"text": prompt}], f"[dub {k + 1}]", hedge=T.hedge_for(DUB_CHUNK))
         finally:
             T.gemini_delete(f["name"])
         items = M.parse_json(raw)

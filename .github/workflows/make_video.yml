@@ -24,14 +24,42 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Install ffmpeg and Hindi font
+      - name: Restore ffmpeg from cache
+        uses: actions/cache@v4
+        with:
+          path: ~/ffmpeg
+          key: ffmpeg-btbn-static-v1
+
+      - name: ffmpeg (ready-made static build from BtbN/FFmpeg-Builds, downloaded once, then cached)
         run: |
-          # the runner's package list is usually fresh: skip the slow update unless install fails
-          sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-noto-core || {
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends ffmpeg fonts-noto-core
-          }
-          fc-list | grep -i "Devanagari" | head -2
+          if [ ! -x "$HOME/ffmpeg/ffmpeg" ]; then
+            mkdir -p "$HOME/ffmpeg"
+            curl -sSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+              | tar xJ --strip-components=2 -C "$HOME/ffmpeg" --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
+          fi
+          echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
+          "$HOME/ffmpeg/ffmpeg" -version | head -1
+
+      - name: Restore fonts from cache
+        id: fonts
+        uses: actions/cache@v4
+        with:
+          path: ~/fonts-cache
+          key: noto-fonts-v1
+
+      - name: Fonts for Indian languages (installed once, then cached)
+        run: |
+          if [ ! -f "$HOME/fonts-cache/.ok" ]; then
+            sudo apt-get install -y -qq --no-install-recommends fonts-noto-core || {
+              sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-core; }
+            mkdir -p "$HOME/fonts-cache"
+            cp /usr/share/fonts/truetype/noto/NotoSans{,Devanagari,Gujarati,Bengali,Tamil,Telugu,Kannada,Malayalam,Arabic,Gurmukhi,Oriya}-{Regular,Bold}.ttf "$HOME/fonts-cache/" 2>/dev/null || true
+            touch "$HOME/fonts-cache/.ok"
+          fi
+          mkdir -p "$HOME/.local/share/fonts"
+          cp "$HOME/fonts-cache/"*.ttf "$HOME/.local/share/fonts/" 2>/dev/null || true
+          fc-cache -f >/dev/null
+          fc-list | grep -ci "Noto Sans Devanagari"
 
       - name: Install Python packages
         run: pip install --quiet --upgrade -r requirements.txt

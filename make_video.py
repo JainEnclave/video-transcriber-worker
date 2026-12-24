@@ -1032,8 +1032,9 @@ def save_edit_kit(job, work, texts, starts, durs, visuals, plans, narration, mus
     sb_update(scenes=manifest, editable=True)
     log(f"edit kit saved: {len(scenes)} scenes")
 def render_clip(kind, src, dur, W, H, dst):
-    common = ["-t", f"{dur:.3f}", "-an", "-r", str(FPS), "-c:v", "libx264", "-preset", "veryfast",
-              "-crf", "20", "-pix_fmt", "yuv420p", dst]
+    # in-between clip: encoded again in the final mix, so the fastest setting (and a bit higher quality)
+    common = ["-t", f"{dur:.3f}", "-an", "-r", str(FPS), "-c:v", "libx264", "-preset", "ultrafast",
+              "-crf", "17", "-pix_fmt", "yuv420p", dst]
     if kind == "video":
         vf = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},setsar=1,fps={FPS}"
         run(["ffmpeg", "-y", "-v", "error", "-stream_loop", "-1", "-i", src, "-vf", vf, *common])
@@ -1210,7 +1211,7 @@ def _ask_audio(mp3: Path, prompt, label):
     f = T.gemini_upload(mp3, "audio/mpeg")
     try:
         return T.gemini_generate([{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}},
-                                  {"text": prompt}], label)
+                                  {"text": prompt}], label, hedge=60)
     finally:
         T.gemini_delete(f["name"])
 
@@ -1695,13 +1696,16 @@ def main():
         # visuals (network bound -> parallel), then clips (cpu bound)
         picks = choose_stock(texts, plans, H > W)
         progress("Preparing visuals", 48)
-        with ThreadPoolExecutor(max_workers=6) as ex:
+        with ThreadPoolExecutor(max_workers=8) as ex:
             visuals = list(ex.map(lambda i: get_visual(i, plans[i], job, W, H, work, picks[i]),
                                   range(len(texts))))
         kinds = [k for k, _ in visuals]
         log("visuals:", {k: kinds.count(k) for k in set(kinds)})
 
         progress("Joining the video", 58)
+        # the music is looked up on the internet while the clips are being made
+        music_pool = ThreadPoolExecutor(max_workers=1)
+        music_job = music_pool.submit(make_music, total, work, bool(job["non_commercial"]))
         clips = [work / f"c{i:04d}.mp4" for i in range(len(texts))]
         done = [0]
 
@@ -1721,7 +1725,8 @@ def main():
         silent = work / "silent.mp4"
         concat_files(clips, silent, list_name="vlist.txt")
 
-        music = make_music(total, work, bool(job["non_commercial"]))
+        music = music_job.result()
+        music_pool.shutdown()
         subs = work / "subs.ass"
         end_text = (job.get("end_text") or "").strip() or None
         has_subs = bool((job["subtitles"] and captions) or end_text)
@@ -1735,12 +1740,6 @@ def main():
         logo = get_logo(job, work)
         final_mix(silent, narration, music, subs if has_subs else None, total, vertical, is_user, out,
                   logo=logo, W=W, logo_pos=job.get("logo_pos") or "top_right")
-
-        try:
-            save_edit_kit(job, work, texts, starts_of(scene_durs), scene_durs, visuals, plans,
-                          narration, music, subs if has_subs else None, W, H, total)
-        except Exception as e:  # noqa: BLE001
-            log("edit kit not saved:", type(e).__name__, str(e)[:200])
 
         size = out.stat().st_size
         log(f"final: {size / 1e6:.1f} MB, {total:.1f} s")
@@ -1756,6 +1755,12 @@ def main():
                   size_bytes=size, duration_sec=round(total, 1))
         log("DONE", storage)
         _notify("Video ready", (title or job.get("title") or "Your video is ready.")[:120])
+        # the kit for "Edit scenes" is saved after the video is ready, so the user does not wait for it
+        try:
+            save_edit_kit(job, work, texts, starts_of(scene_durs), scene_durs, visuals, plans,
+                          narration, music, subs if has_subs else None, W, H, total)
+        except Exception as e:  # noqa: BLE001
+            log("edit kit not saved:", type(e).__name__, str(e)[:200])
 
 
 _owner = {"user_id": None}

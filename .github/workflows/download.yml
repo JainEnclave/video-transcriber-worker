@@ -40,6 +40,27 @@ jobs:
           echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
           "$HOME/ffmpeg/ffmpeg" -version | head -1
 
+      - name: Restore fonts from cache
+        id: fonts
+        uses: actions/cache@v4
+        with:
+          path: ~/fonts-cache
+          key: noto-fonts-v1
+
+      - name: Fonts for Indian languages (installed once, then cached)
+        run: |
+          if [ ! -f "$HOME/fonts-cache/.ok" ]; then
+            sudo apt-get install -y -qq --no-install-recommends fonts-noto-core || {
+              sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-core; }
+            mkdir -p "$HOME/fonts-cache"
+            cp /usr/share/fonts/truetype/noto/NotoSans{,Devanagari,Gujarati,Bengali,Tamil,Telugu,Kannada,Malayalam,Arabic,Gurmukhi,Oriya}-{Regular,Bold}.ttf "$HOME/fonts-cache/" 2>/dev/null || true
+            touch "$HOME/fonts-cache/.ok"
+          fi
+          mkdir -p "$HOME/.local/share/fonts"
+          cp "$HOME/fonts-cache/"*.ttf "$HOME/.local/share/fonts/" 2>/dev/null || true
+          fc-cache -f >/dev/null
+          fc-list | grep -ci "Noto Sans Devanagari"
+
       - uses: denoland/setup-deno@v2   # JavaScript runtime yt-dlp needs for YouTube
         with:
           deno-version: v2.x

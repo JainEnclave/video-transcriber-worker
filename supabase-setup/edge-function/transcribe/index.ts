@@ -115,7 +115,7 @@ async function dispatch(jobId: string, workflow = "transcribe.yml"): Promise<str
   return `GitHub did not start the job (HTTP ${r.status}): ${(await r.text()).slice(0, 200)}`;
 }
 
-const GEMINI_MODELS = ["gemini-flash-latest", "gemini-3.6-flash", "gemini-3-flash-preview", "gemini-2.5-flash"];
+const GEMINI_MODELS = ["gemini-3-flash-preview", "gemini-3.6-flash", "gemini-2.5-flash", "gemini-flash-latest"];
 
 // The edge function itself is stopped by Supabase after about 150 s, so each Gemini
 // model gets a time limit and a slow one is skipped for the next, all within one budget.

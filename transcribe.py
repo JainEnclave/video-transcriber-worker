@@ -38,16 +38,17 @@ MODEL_CANDIDATES = [
     m
     for m in [
         (os.environ.get("GEMINI_MODEL") or "").strip(),
-        "gemini-flash-latest",
-        "gemini-3.6-flash",
+        # order from measured speed (Dec 2026): flash-latest was often the slowest / busiest
         "gemini-3-flash-preview",
+        "gemini-3.6-flash",
         "gemini-2.5-flash",
+        "gemini-flash-latest",
     ]
     if m
 ]
 
 CHUNK_SECONDS = 300  # 5-minute pieces, sent to Gemini side by side
-PARALLEL = 4  # pieces processed at the same time
+PARALLEL = 6  # pieces processed at the same time
 GEMINI_BASE = "https://generativelanguage.googleapis.com"
 
 PROMPT = """Transcribe ALL speech in this media, from start to end, word for word.
@@ -257,10 +258,60 @@ FAST_TEXT_MODELS = [
 ]
 
 
-def gemini_generate(parts, label="", models=None, timeout=600):
+def gemini_generate(parts, label="", models=None, timeout=600, hedge=None):
+    """generateContent, raced: the first model is asked; if it has not answered after `hedge`
+    seconds, or it fails, the next model is asked too, side by side (at most 3 at once).
+    The first good answer wins. This cuts the long waits of a slow or busy model."""
+    models = list(models or MODEL_CANDIDATES)
+    if hedge is None or len(models) < 2:
+        return _gemini_sequential(parts, label, models, timeout)
+    import queue as qu
+    import threading
+
+    last_err = None
+    for round_no in range(3):
+        if round_no:
+            wait = 15 * round_no
+            log(f"{label} all models failed, waiting {wait}s")
+            time.sleep(wait)
+        results = qu.Queue()
+        todo = list(models)
+        alive = 0
+
+        def start(m):
+            def work():
+                try:
+                    results.put((True, _gemini_sequential(parts, label, [m], timeout, 1)))
+                except Exception as e:  # noqa: BLE001
+                    results.put((False, str(e)))
+            threading.Thread(target=work, daemon=True).start()  # daemon: a slow loser never blocks the exit
+
+        start(todo.pop(0))
+        alive = 1
+        while alive:
+            try:
+                ok, val = results.get(timeout=hedge)
+            except qu.Empty:
+                if todo and alive < 3:
+                    m = todo.pop(0)
+                    log(f"{label} no answer after {hedge:.0f}s, also asking {m}")
+                    start(m)
+                    alive += 1
+                continue
+            alive -= 1
+            if ok:
+                return val
+            last_err = val
+            if todo and alive < 3:
+                start(todo.pop(0))
+                alive += 1
+    raise RuntimeError(last_err or "No Gemini model worked")
+
+
+def _gemini_sequential(parts, label="", models=None, timeout=600, rounds=3):
     """Call generateContent. Busy/overloaded/slow model -> quickly try the next one."""
     last_err = None
-    for round_no in range(3):  # whole model list, up to 3 rounds
+    for round_no in range(rounds):  # whole model list, up to 3 rounds
         if round_no:
             wait = 20 * round_no
             log(f"{label} all models busy, waiting {wait}s")
@@ -483,6 +534,12 @@ def youtube_oembed_title(url):
     return None
 
 
+def hedge_for(seconds):
+    """how long to wait for one model before also asking the next: a 5-minute piece
+    normally comes back in 20-60 s, so after ~75 s the first model is probably stuck"""
+    return max(45.0, min(120.0, 30 + 0.15 * float(seconds or 0)))
+
+
 def _keep_going(fn, n):
     """With several pieces, one piece that fails gives a note instead of failing the whole transcript."""
     if n <= 1:
@@ -508,7 +565,8 @@ def _check_pieces(texts):
 
 def transcribe_youtube_link(url, duration, prompt, pieces=False):
     if not duration or duration <= CHUNK_SECONDS * 1.4:
-        text = gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}], "[full]")
+        text = gemini_generate([{"file_data": {"file_uri": url}}, {"text": prompt}], "[full]",
+                               hedge=hedge_for(duration or CHUNK_SECONDS))
         return [(0, text)] if pieces else text
     clips = []
     start = 0
@@ -529,6 +587,7 @@ def transcribe_youtube_link(url, duration, prompt, pieces=False):
                 {"text": prompt},
             ],
             f"[{st // 60}-{en // 60} min]",
+            hedge=hedge_for(en - st),
         )
 
     with ThreadPoolExecutor(max_workers=PARALLEL) as ex:
@@ -603,6 +662,7 @@ def transcribe_by_download(url, prompt, pieces=False):
                 return gemini_generate(
                     [{"file_data": {"mime_type": "audio/mpeg", "file_uri": f["uri"]}}, {"text": prompt}],
                     label,
+                    hedge=hedge_for(CHUNK_SECONDS),
                 )
             finally:
                 gemini_delete(f["name"])

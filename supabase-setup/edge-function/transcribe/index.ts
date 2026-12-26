@@ -1243,6 +1243,170 @@ Deno.serve(async (req) => {
         return json({ ok: true });
       }
 
+      // ---- Posts tab (admin): 2 posts a day for each Facebook profile, approval, copy-paste ----
+      case "social_list": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const date = /^\d{4}-\d{2}-\d{2}$/.test(String(body.date ?? "")) ? String(body.date) : istToday();
+        const [acc, drafts, days] = await Promise.all([
+          db.from("social_accounts").select("*").order("sort", { ascending: true }),
+          db.from("social_drafts").select("*").eq("for_date", date).order("slot", { ascending: true }),
+          db.from("social_drafts").select("for_date,status").order("for_date", { ascending: false }).limit(400),
+        ]);
+        if (acc.error) throw acc.error;
+        if (drafts.error) throw drafts.error;
+        const byDay: Record<string, { total: number; waiting: number }> = {};
+        for (const d of days.data ?? []) {
+          const x = (byDay[d.for_date] ??= { total: 0, waiting: 0 });
+          x.total++;
+          if (d.status === "ready" || d.status === "approved") x.waiting++;
+        }
+        return json({
+          date,
+          today: istToday(),
+          accounts: acc.data ?? [],
+          drafts: drafts.data ?? [],
+          days: Object.entries(byDay).slice(0, 30).map(([d, v]) => ({ date: d, ...v })),
+        });
+      }
+
+      case "social_update_draft": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const f: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        if (typeof body.body === "string") f.body = body.body.slice(0, 20000);
+        if (typeof body.card_line === "string") f.card_line = body.card_line.slice(0, 400);
+        if (typeof body.use_picture === "boolean") f.use_picture = body.use_picture;
+        if (typeof body.post_link === "string") f.post_link = body.post_link.trim().slice(0, 500) || null;
+        const st = String(body.status ?? "");
+        if (["ready", "approved", "posted", "rejected"].includes(st)) {
+          f.status = st;
+          if (st === "approved") f.approved_at = new Date().toISOString();
+          if (st === "posted") f.posted_at = new Date().toISOString();
+          if (st === "ready") Object.assign(f, { approved_at: null, posted_at: null });
+        }
+        const { data, error } = await db.from("social_drafts").update(f).eq("id", id).select("*").maybeSingle();
+        if (error) throw error;
+        if (!data) return json({ error: "This post was not found" }, 404);
+        return json({ item: data });
+      }
+
+      case "social_write": {
+        // write again one post (id), or all missing posts of a day (date)
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        let job: string;
+        if (id) {
+          const { data, error } = await db
+            .from("social_drafts")
+            .update({ status: "writing", error: null, updated_at: new Date().toISOString() })
+            .eq("id", id)
+            .in("status", ["ready", "rejected", "error"])
+            .select("id");
+          if (error) throw error;
+          if (!data?.length) return json({ error: "Only a post that is not approved yet can be written again" }, 400);
+          job = `draft:${id}`;
+        } else {
+          const date = /^\d{4}-\d{2}-\d{2}$/.test(String(body.date ?? "")) ? String(body.date) : istToday();
+          job = `date:${date}`;
+        }
+        const err = await dispatch(job, "social.yml");
+        if (err) {
+          if (id) await db.from("social_drafts").update({ status: "error", error: err }).eq("id", id);
+          return json({ error: err }, 502);
+        }
+        await logActivity(me, "social_write", { job });
+        return json({ ok: true });
+      }
+
+      case "social_update_account": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const f: Record<string, unknown> = { updated_at: new Date().toISOString() };
+        for (const k of ["name", "profile_url", "hashtag", "topics", "style"]) {
+          if (typeof body[k] === "string") f[k] = (body[k] as string).trim().slice(0, 3000) || null;
+        }
+        if (f.name === null) return json({ error: "The name cannot be empty" }, 400);
+        if (["start", "end", "none"].includes(String(body.hashtag_pos))) f.hashtag_pos = body.hashtag_pos;
+        if (typeof body.use_trends === "boolean") f.use_trends = body.use_trends;
+        if (typeof body.active === "boolean") f.active = body.active;
+        if (body.followers !== undefined)
+          f.followers = Number.isFinite(Number(body.followers)) ? Math.max(0, Math.round(Number(body.followers))) : null;
+        const { data, error } = await db.from("social_accounts").update(f).eq("id", id).select("*").maybeSingle();
+        if (error) throw error;
+        if (!data) return json({ error: "This profile was not found" }, 404);
+        return json({ item: data });
+      }
+
+      case "social_stats": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const acc = String(body.account_id ?? "");
+        let q = db
+          .from("social_stats")
+          .select("id,account_id,post_date,text,place,views,viewers,engagement,comments,impressions,link,use_as_example,source")
+          .order("views", { ascending: false, nullsFirst: false })
+          .limit(acc ? 200 : 500);
+        if (acc) q = q.eq("account_id", acc);
+        const { data, error } = await q;
+        if (error) throw error;
+        return json({ items: data ?? [] });
+      }
+
+      case "social_set_stat": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        if (body.remove === true) {
+          const { error } = await db.from("social_stats").delete().eq("id", id);
+          if (error) throw error;
+        } else {
+          const { error } = await db
+            .from("social_stats")
+            .update({ use_as_example: body.use_as_example === true, updated_at: new Date().toISOString() })
+            .eq("id", id);
+          if (error) throw error;
+        }
+        return json({ ok: true });
+      }
+
+      case "social_import": {
+        // rows read from Facebook's "Export data" file (or a file Claude made): same post again = numbers updated
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const acc = String(body.account_id ?? "");
+        const { data: a } = await db.from("social_accounts").select("id").eq("id", acc).maybeSingle();
+        if (!a) return json({ error: "Choose the profile this file belongs to" }, 400);
+        const rows = (Array.isArray(body.rows) ? body.rows : []).slice(0, 2000) as Record<string, unknown>[];
+        const num = (v: unknown) => {
+          const n = Number(String(v ?? "").replace(/[,\s]/g, ""));
+          return Number.isFinite(n) && String(v ?? "").trim() !== "" ? Math.round(n) : null;
+        };
+        const parsed = rows
+          .map((r) => {
+            const text = String(r.text ?? "").trim().slice(0, 6000);
+            const date = /^\d{4}-\d{2}-\d{2}$/.test(String(r.post_date ?? "")) ? String(r.post_date) : null;
+            const link = String(r.link ?? "").trim().slice(0, 500) || null;
+            const key = `${acc}:` + (link ?? `${date ?? "?"}:${text.slice(0, 80)}`);
+            return {
+              account_id: acc,
+              key,
+              post_date: date,
+              text: text || null,
+              place: String(r.place ?? "").trim().slice(0, 200) || null,
+              views: num(r.views),
+              viewers: num(r.viewers),
+              engagement: num(r.engagement),
+              comments: num(r.comments),
+              impressions: num(r.impressions),
+              link,
+              use_as_example: text.length >= 20,
+              source: String(body.source ?? "file").slice(0, 60),
+              updated_at: new Date().toISOString(),
+            };
+          })
+          .filter((r) => r.views !== null || r.engagement !== null);
+        if (!parsed.length) return json({ error: "No post with views was found in this file" }, 400);
+        // one row per key (the last one wins), so the upsert does not fail on repeats
+        const unique = [...new Map(parsed.map((r) => [r.key, r])).values()];
+        const { error } = await db.from("social_stats").upsert(unique, { onConflict: "key" });
+        if (error) throw error;
+        await logActivity(me, "social_import", { account: acc, rows: unique.length });
+        return json({ ok: true, rows: unique.length });
+      }
+
       // Summary, key points and chapters (with times when the SRT is made) of a transcript
       case "summary":
         return startAiJob(async () => {

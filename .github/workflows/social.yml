@@ -1,0 +1,39 @@
+name: Daily posts for Facebook profiles
+
+# Every day at about 9:00 India time: 2 new posts for each active profile (Posts tab in the app).
+# "Write again" / "Write the day's posts" in the app start it at once.
+on:
+  schedule:
+    - cron: "31 3 * * *"
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "empty = today, date:YYYY-MM-DD, or draft:<id>"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  write:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: pip install --quiet requests pywebpush
+
+      - name: Write posts
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: python social.py

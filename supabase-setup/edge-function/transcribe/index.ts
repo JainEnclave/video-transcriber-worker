@@ -428,6 +428,19 @@ function istToday() {
   return new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
 }
 
+/** every file under a folder of a bucket, also in its sub-folders */
+async function removeFolder(bucket: string, folder: string) {
+  for (let round = 0; round < 50; round++) {
+    const { data } = await db.storage.from(bucket).list(folder, { limit: 1000 });
+    if (!data?.length) return;
+    const files = data.filter((f) => f.id).map((f) => `${folder}/${f.name}`);
+    for (const sub of data.filter((f) => !f.id)) await removeFolder(bucket, `${folder}/${sub.name}`);
+    if (!files.length) return;
+    await db.storage.from(bucket).remove(files);
+    if (data.length < 1000) return;
+  }
+}
+
 async function removeEditKit(videoId: string) {
   try {
     const dir = `edit/${videoId}`;
@@ -714,6 +727,51 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
       if (patch.active === false) await db.from("app_sessions").delete().eq("user_id", id);
       await logActivity(me, "admin_update_user", { user: u.name, ...patch });
       return json({ ok: true });
+    }
+
+    case "admin_delete_user": {
+      // everything of this user is removed for ever: files, transcripts, videos, downloads,
+      // credits, usage, activity, devices. The app asks the admin to type DELETE first.
+      if (!id) return json({ error: "id missing" }, 400);
+      if (body.confirm !== "DELETE") return json({ error: "Type DELETE to confirm" }, 400);
+      const { data: u } = await db.from("app_users").select("id").eq("id", id).maybeSingle();
+      if (!u) return json({ error: "This user was not found" }, 404);
+      const counts = { transcripts: 0, videos: 0, downloads: 0 };
+      const { data: vids } = await db
+        .from("videos")
+        .select("id,storage,video_path,recording_path")
+        .eq("user_id", id);
+      for (const v of vids ?? []) {
+        if (v.storage === "supabase" && v.video_path) await db.storage.from("videos").remove([v.video_path]);
+        if (v.recording_path) await db.storage.from("recordings").remove([v.recording_path]);
+        await db.storage.from("videos").remove([`thumbs/${v.id}.jpg`]);
+        await removeEditKit(v.id);
+        await db.from("posts").delete().eq("media_table", "videos").eq("media_id", v.id);
+        const { error } = await db.from("videos").delete().eq("id", v.id);
+        if (error) throw error;
+        counts.videos++;
+      }
+      const { data: dls } = await db.from("downloads").select("id,storage,file_path").eq("user_id", id);
+      for (const d of dls ?? []) {
+        if (d.storage === "supabase" && d.file_path) await db.storage.from("downloads").remove([d.file_path]);
+        await db.from("posts").delete().eq("media_table", "downloads").eq("media_id", d.id);
+        const { error } = await db.from("downloads").delete().eq("id", d.id);
+        if (error) throw error;
+        counts.downloads++;
+      }
+      const { data: trs, error: tErr } = await db.from("transcripts").delete().eq("user_id", id).select("id");
+      if (tErr) throw tErr;
+      counts.transcripts = trs?.length ?? 0;
+      // the user's own folders (recordings, own voice)
+      for (const bucket of ["recordings", "voice"]) await removeFolder(bucket, id);
+      for (const t of ["app_sessions", "push_subs", "usage", "credits", "activity"]) {
+        const { error } = await db.from(t).delete().eq("user_id", id);
+        if (error) throw error;
+      }
+      const { error } = await db.from("app_users").delete().eq("id", id);
+      if (error) throw error;
+      await logActivity(me, "admin_delete_user", counts);
+      return json({ ok: true, ...counts });
     }
 
     case "admin_add_credit": {

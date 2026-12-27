@@ -34,6 +34,7 @@ SERVICE_KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
 VIDEO_ID = os.environ.get("VIDEO_ID", "")
 PIXABAY_KEY = (os.environ.get("PIXABAY_API_KEY") or "").strip()
 PEXELS_KEY = (os.environ.get("PEXELS_API_KEY") or "").strip()
+UNSPLASH_KEY = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
 POLLINATIONS_KEY = (os.environ.get("POLLINATIONS_API_KEY") or "").strip()
 FREESOUND_KEY = (os.environ.get("FREESOUND_API_KEY") or "").strip()
 # Big admin videos go to a separate PRIVATE repo (this worker repo is public)
@@ -492,7 +493,12 @@ def stock_candidates(plan, vertical):
         if cid not in seen:
             seen.add(cid)
             cands.append({"id": cid, "kind": "image", "tags": h.get("tags", ""), "hit": h})
-    return cands[:7]
+    for h in unsplash_images(plan["q"][0], vertical)[:2]:
+        cid = f"us{h['id']}"
+        if cid not in seen:
+            seen.add(cid)
+            cands.append({"id": cid, "kind": "image", "tags": h.get("tags", ""), "hit": h})
+    return cands[:9]
 
 
 _STOP = {"a", "an", "the", "of", "and", "in", "on", "with", "for", "to", "at", "by", "from", "indian", "india"}
@@ -567,6 +573,11 @@ def download_candidate(c, quality, base):
         return None
     dest = base.with_suffix(".mp4" if c["kind"] == "video" else ".jpg")
     download(url, dest)
+    if h.get("_dl") and UNSPLASH_KEY:  # Unsplash asks to be told when one of its photos is used
+        try:
+            requests.get(h["_dl"], headers={"Authorization": f"Client-ID {UNSPLASH_KEY}"}, timeout=15)
+        except requests.RequestException:
+            pass
     _used.add(c["id"])
     _src[str(dest)] = {"type": "url", "url": url, "thumb": hit_thumb(c["kind"], h)}
     return c["kind"], dest
@@ -694,6 +705,55 @@ def to_wav(src, dst, pad_to=None):
     run(["ffmpeg", "-y", "-v", "error", "-i", src, *af, "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", dst])
 
 
+XFADE = 0.4          # seconds of each soft change from one scene to the next
+TRANSITIONS = ["fade", "fade", "fade", "dissolve", "smoothleft", "smoothright", "smoothup", "circleopen"]
+
+
+def overlap(durs, i):
+    """extra seconds clip i needs at its end for the change into the next scene"""
+    if i >= len(durs) - 1:
+        return 0.0
+    return round(min(XFADE, 0.35 * durs[i], 0.35 * durs[i + 1]), 3)
+
+
+def join_clips(clips, durs, dst, batch=12):
+    """Scenes joined with soft changes (crossfade, slide ...). Each clip was made a little longer
+    (overlap) so every scene still starts exactly at its time and the voice stays in sync.
+    Done in groups of `batch` so long videos stay light; groups meet with a plain cut."""
+    dst = Path(dst)
+    parts = []
+    for b in range(0, len(clips), batch):
+        idx = list(range(b, min(b + batch, len(clips))))
+        part = dst.with_name(f"join{b:04d}.mp4")
+        length = sum(durs[i] for i in idx)
+        if len(idx) == 1:
+            run(["ffmpeg", "-y", "-v", "error", "-i", clips[idx[0]], "-t", f"{length:.3f}", "-an",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p", part])
+            parts.append(part)
+            continue
+        inputs, fc = [], []
+        for k, i in enumerate(idx):
+            inputs += ["-i", clips[i]]
+            fc.append(f"[{k}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={FPS},format=yuv420p[s{k}]")
+        last, t = "s0", 0.0
+        for k in range(1, len(idx)):
+            t += durs[idx[k - 1]]
+            x = max(0.05, overlap(durs, idx[k - 1]))
+            name = f"x{k}"
+            # the change starts where scene k begins, so every scene keeps its own start time
+            fc.append(f"[{last}][s{k}]xfade=transition={random.choice(TRANSITIONS)}:duration={x:.3f}"
+                      f":offset={t:.3f}[{name}]")
+            last = name
+        run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(fc), "-map", f"[{last}]",
+             "-t", f"{length:.3f}", "-an", "-r", str(FPS), "-c:v", "libx264", "-preset", "ultrafast",
+             "-crf", "17", "-pix_fmt", "yuv420p", part])
+        parts.append(part)
+    if len(parts) == 1:
+        Path(parts[0]).replace(dst)
+    else:
+        concat_files(parts, dst, list_name="jlist.txt")
+
+
 def concat_files(files, dst, copy=True, list_name="list.txt"):
     lst = Path(dst).with_name(list_name)
     lst.write_text("".join(f"file '{Path(f).resolve()}'\n" for f in files))
@@ -780,6 +840,32 @@ def pixabay_images(q, vertical):
             "orientation": "vertical" if vertical else "horizontal", "per_page": 20}, timeout=30)
         _cache[key] = r.json().get("hits", []) if r.ok else []
     return _cache[key]
+
+
+def unsplash_images(q, vertical):
+    """Unsplash photos in the same shape as Pixabay's (so the rest of the code needs no change)."""
+    if not UNSPLASH_KEY:
+        return []
+    try:
+        h = {"Authorization": f"Client-ID {UNSPLASH_KEY}", "Accept-Version": "v1"}
+        r = requests.get("https://api.unsplash.com/search/photos", headers=h, timeout=20, params={
+            "query": q, "per_page": 3, "content_filter": "high",
+            "orientation": "portrait" if vertical else "landscape"})
+        if not r.ok:
+            log("unsplash", r.status_code)
+            return []
+        out = []
+        for p in r.json().get("results", []):
+            u = p.get("urls") or {}
+            tags = " ".join([p.get("alt_description") or "", p.get("description") or "",
+                             *[t.get("title", "") for t in p.get("tags") or [] if isinstance(t, dict)]])
+            out.append({"id": p["id"], "tags": tags, "webformatURL": u.get("small"),
+                        "largeImageURL": (u.get("raw") + "&w=1920&q=85") if u.get("raw") else u.get("regular"),
+                        "_dl": (p.get("links") or {}).get("download_location")})
+        return out
+    except Exception as e:  # noqa: BLE001
+        log("unsplash failed", e)
+        return []
 
 
 def pexels_videos(q, vertical):
@@ -957,7 +1043,9 @@ def logo_overlay(pos, W, bottom_gap=0.04):
 def final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=None, W=None,
               logo_pos="top_right"):
     """Pictures + narration + soft music (+ burnt-in subtitles, + logo in the corner) -> the final mp4."""
-    vf = f"ass={subs}" if subs else "null"
+    # a light, even look: a little more contrast and colour, soft dark corners, a touch of sharpness
+    look = "eq=contrast=1.05:saturation=1.12:gamma=0.98,vignette=angle=0.45,unsharp=5:5:0.35:5:5:0"
+    vf = f"{look},ass={subs}" if subs else look
     logo_in, logo_fc = [], ""
     if logo and W:
         lw = int(W * (0.18 if vertical else 0.12)) // 2 * 2
@@ -973,9 +1061,14 @@ def final_mix(silent, narration, music, subs, total, vertical, is_user, out, log
          *logo_in,
          "-filter_complex",
          (f"[0:v]{vf}[vs];{logo_fc}" if logo_fc else f"[0:v]{vf}[v];") +
-         f"[2:a]volume=0.10,afade=t=out:st={fade:.2f}:d=2.5[m];"
-         "[1:a]aresample=44100,aformat=channel_layouts=stereo[n];"
-         "[n][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0[a]",
+         # the music goes down by itself while the voice speaks (and comes back in the pauses);
+         # then the whole sound is made evenly loud, as social media apps expect
+         f"[2:a]aresample=44100,aformat=channel_layouts=stereo,volume=0.22,"
+         f"afade=t=in:d=1.5,afade=t=out:st={fade:.2f}:d=2.5[m0];"
+         "[1:a]aresample=44100,aformat=channel_layouts=stereo,asplit=2[n][nk];"
+         "[m0][nk]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[m];"
+         "[n][m]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,"
+         "loudnorm=I=-14:TP=-1.5:LRA=11[a]",
          "-map", "[v]", "-map", "[a]", "-t", f"{total:.3f}",
          "-c:v", "libx264", "-preset", "veryfast", "-crf", crf, *rate, "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", abr, "-movflags", "+faststart", out], timeout=5400)
@@ -1041,10 +1134,20 @@ def render_clip(kind, src, dur, W, H, dst):
     elif kind == "image":
         frames = max(1, int(dur * FPS) + 1)
         bw, bh = int(W * 1.25) // 2 * 2, int(H * 1.25) // 2 * 2
-        zin = random.choice([True, False])
-        z = "min(1+0.12*on/{f},1.12)" if zin else "max(1.12-0.12*on/{f},1)"
+        f = frames
+        # a different, smooth camera move for every picture (eased so it starts and ends softly)
+        e = f"(0.5-0.5*cos(PI*on/{f}))"
+        moves = {
+            "zoom_in": (f"1+0.14*{e}", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"),
+            "zoom_out": (f"1.14-0.14*{e}", "iw/2-(iw/zoom/2)", "ih/2-(ih/zoom/2)"),
+            "pan_right": ("1.12", f"(iw-iw/zoom)*{e}", "ih/2-(ih/zoom/2)"),
+            "pan_left": ("1.12", f"(iw-iw/zoom)*(1-{e})", "ih/2-(ih/zoom/2)"),
+            "pan_up": ("1.12", "iw/2-(iw/zoom/2)", f"(ih-ih/zoom)*(1-{e})"),
+            "zoom_in_corner": (f"1+0.18*{e}", f"(iw-iw/zoom)*0.3*{e}", f"(ih-ih/zoom)*0.3*{e}"),
+        }
+        z, x, y = moves[random.choice(list(moves))]
         vf = (f"scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
-              f"zoompan=z='{z.format(f=frames)}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
+              f"zoompan=z='{z}':x='{x}':y='{y}'"
               f":d={frames}:s={W}x{H}:fps={FPS},setsar=1")
         run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-framerate", "1", "-t", "1", "-i", src,
              "-vf", vf, *common])
@@ -1467,18 +1570,21 @@ def remake(job):
         progress("Joining the video", 50)
         clips = [work / f"c{i:04d}.mp4" for i in range(len(scenes))]
 
+        sdurs = [sc["dur"] for sc in scenes]
+
         def mk(i):
             kind, src, _ = got[i]
+            d = sdurs[i] + overlap(sdurs, i)
             try:
-                render_clip(kind, src, scenes[i]["dur"], W, H, clips[i])
+                render_clip(kind, src, d, W, H, clips[i])
             except Exception as e:  # noqa: BLE001
                 log(f"clip {i} failed ({e}); plain background")
-                render_clip("color", None, scenes[i]["dur"], W, H, clips[i])
+                render_clip("color", None, d, W, H, clips[i])
 
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
             list(ex.map(mk, range(len(clips))))
         silent = work / "silent.mp4"
-        concat_files(clips, silent, list_name="vlist.txt")
+        join_clips(clips, sdurs, silent)
 
         progress("Making the final video", 85)
         out = work / "final.mp4"
@@ -1711,11 +1817,12 @@ def main():
 
         def mk(i):
             kind, src = visuals[i]
+            d = scene_durs[i] + overlap(scene_durs, i)
             try:
-                render_clip(kind, src, scene_durs[i], W, H, clips[i])
+                render_clip(kind, src, d, W, H, clips[i])
             except Exception as e:  # noqa: BLE001
                 log(f"clip {i} failed ({e}); using plain background")
-                render_clip("color", None, scene_durs[i], W, H, clips[i])
+                render_clip("color", None, d, W, H, clips[i])
             done[0] += 1
             if done[0] % 10 == 0:
                 progress(f"Joining the video ({done[0]}/{len(clips)})", 58 + 30 * done[0] / max(1, len(clips)))
@@ -1723,7 +1830,7 @@ def main():
         with ThreadPoolExecutor(max_workers=os.cpu_count() or 2) as ex:
             list(ex.map(mk, range(len(clips))))
         silent = work / "silent.mp4"
-        concat_files(clips, silent, list_name="vlist.txt")
+        join_clips(clips, scene_durs, silent)
 
         music = music_job.result()
         music_pool.shutdown()

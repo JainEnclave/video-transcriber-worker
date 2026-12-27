@@ -79,7 +79,14 @@ def main():
         return 1
     log("balance before:", balance())
     try:
+        r = requests.get(f"{BASE}/video/models", headers=H, params={"free": "true"}, timeout=30)
+        log("FREE video models:", r.status_code, r.text[:600])
+    except requests.RequestException as e:
+        log("free list failed:", e)
+    try:
         models = video_models()
+        if models and isinstance(models, list):
+            log("first model entry:", json.dumps(models[0])[:700])
         for m in models if isinstance(models, list) else []:
             name = m.get("name") or m.get("id")
             if not any(x in str(name) for x in ("seedance", "wan", "ltx", "veo", "kling", "minimax", "p-video")):

@@ -1,0 +1,36 @@
+name: Test AI video clip (Pollinations)
+
+# Shows the prices of Pollinations' video models and the balance, and makes one short test clip.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "model (empty = bytedance/seedance-2.0-mini)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install --quiet requests
+      - name: Test
+        env:
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          TEST_MODEL: ${{ inputs.model }}
+        run: python ai_video.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-clip
+          path: test_clip.mp4
+          if-no-files-found: ignore
+          retention-days: 3

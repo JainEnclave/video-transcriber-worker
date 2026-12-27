@@ -1,4 +1,5 @@
--- 17: Posts tab - length range for each profile, and stock photos (Pexels + Pixabay) for each post.
+-- 17: Posts tab - length range for each profile, stock photos (Unsplash, Pixabay, Pexels, Wikimedia)
+-- for each post, and the crop of the chosen photo.
 -- Run this BEFORE deploying the new edge function. Running it twice changes nothing.
 
 -- length of a post in characters (the whole post, hashtag included); empty = no rule
@@ -11,6 +12,8 @@ where id in ('anahad', 'samay', 'satya') and min_chars is null and max_chars is 
 alter table public.social_drafts add column if not exists photos jsonb not null default '[]'::jsonb;
 alter table public.social_drafts add column if not exists photo_pick text;
 alter table public.social_drafts add column if not exists picture_mode text not null default 'none';
+-- the part of the photo you cut out (crop): {x, y, w, h} as parts of the photo (0 to 1)
+alter table public.social_drafts add column if not exists photo_crop jsonb;
 do $$ begin
   alter table public.social_drafts add constraint social_drafts_picture_mode_check
     check (picture_mode in ('none', 'photo', 'photo_line'));

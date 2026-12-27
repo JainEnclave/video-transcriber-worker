@@ -1314,7 +1314,9 @@ Deno.serve(async (req) => {
         if (drafts.error) throw drafts.error;
         // photos of the posts: links that work for 6 hours
         const paths = (drafts.data ?? []).flatMap((d) =>
-          ((d.photos ?? []) as { path?: string }[]).map((p) => p.path).filter((x): x is string => !!x),
+          ((d.photos ?? []) as { path?: string }[])
+            .map((p) => p.path)
+            .filter((x): x is string => !!x && !x.startsWith("ext:")),
         );
         const urls: Record<string, string> = {};
         if (paths.length) {
@@ -1322,7 +1324,11 @@ Deno.serve(async (req) => {
           for (const x of signed ?? []) if (x.path && x.signedUrl) urls[x.path] = x.signedUrl;
         }
         for (const d of drafts.data ?? []) {
-          d.photos = ((d.photos ?? []) as { path: string }[]).map((p) => ({ ...p, url: urls[p.path] ?? null }));
+          // Unsplash photos stay on Unsplash's own links
+          d.photos = ((d.photos ?? []) as { path: string; link?: string }[]).map((p) => ({
+            ...p,
+            url: p.link ?? urls[p.path] ?? null,
+          }));
         }
         const byDay: Record<string, { total: number; waiting: number }> = {};
         for (const d of days.data ?? []) {
@@ -1351,6 +1357,18 @@ Deno.serve(async (req) => {
           const ok = ((cur?.photos ?? []) as { path: string }[]).some((p) => p.path === body.photo_pick);
           if (!ok) return json({ error: "This photo is not one of this post's photos" }, 400);
           f.photo_pick = body.photo_pick;
+          f.photo_crop = null;
+        }
+        if (body.photo_crop === null) f.photo_crop = null;
+        else if (body.photo_crop && typeof body.photo_crop === "object") {
+          const c = body.photo_crop as Record<string, unknown>;
+          const n = (k: string) => Math.min(1, Math.max(0, Number(c[k])));
+          const crop = { x: n("x"), y: n("y"), w: n("w"), h: n("h") };
+          if (Object.values(crop).some((v) => !Number.isFinite(v)) || crop.w < 0.02 || crop.h < 0.02)
+            return json({ error: "This crop is not right" }, 400);
+          crop.w = Math.min(crop.w, 1 - crop.x);
+          crop.h = Math.min(crop.h, 1 - crop.y);
+          f.photo_crop = crop;
         }
         if (typeof body.post_link === "string") f.post_link = body.post_link.trim().slice(0, 500) || null;
         const st = String(body.status ?? "");

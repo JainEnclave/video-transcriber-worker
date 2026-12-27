@@ -5,6 +5,7 @@ Runs from .github/workflows/social.yml:
   every day at about 9:00 (India)  -> today's missing posts of all active profiles
   JOB_ID "date:YYYY-MM-DD"         -> the missing posts of that day ("Write the day's posts")
   JOB_ID "draft:<id>"              -> this one post written again ("Write again")
+  JOB_ID "test_photos:<words>"     -> only shows which photos would be found
 """
 
 import json
@@ -24,8 +25,9 @@ KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
 GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
 PEXELS_KEY = (os.environ.get("PEXELS_API_KEY") or "").strip()
 PIXABAY_KEY = (os.environ.get("PIXABAY_API_KEY") or "").strip()
+UNSPLASH_KEY = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
 BUCKET = "social"
-PHOTOS_EACH = 3          # photos from each site for one post
+PHOTOS_TOTAL = 6         # photos for one post, shared between the sites
 KEEP_PHOTO_DAYS = 7
 JOB = (os.environ.get("JOB_ID") or "").strip()
 H = {"apikey": KEY, "Authorization": f"Bearer {KEY}", "Content-Type": "application/json"}
@@ -217,61 +219,125 @@ def remove_photos(paths):
         storage("DELETE", f"object/{BUCKET}", json={"prefixes": list(paths)})
 
 
-def find_photos(query):
-    """up to PHOTOS_EACH photos from Pexels and from Pixabay: (source, image url, credit, page)"""
+def _strip_html(t):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", t or "")).strip()
+
+
+def _pexels(q, n):
+    r = requests.get("https://api.pexels.com/v1/search", timeout=20, headers={"Authorization": PEXELS_KEY},
+                     params={"query": q, "per_page": n, "orientation": "square"})
+    if not r.ok:
+        log("Pexels", r.status_code, r.text[:120])
+        return []
+    return [{"source": "pexels", "get": p["src"].get("large2x") or p["src"]["large"],
+             "credit": f"Photo: {p.get('photographer') or ''} / Pexels", "page": p.get("url") or ""}
+            for p in r.json().get("photos", [])[:n]]
+
+
+def _pixabay(q, n):
+    r = requests.get("https://pixabay.com/api/", timeout=20,
+                     params={"key": PIXABAY_KEY, "q": q, "image_type": "photo", "safesearch": "true",
+                             "per_page": max(3, n)})
+    if not r.ok:
+        log("Pixabay", r.status_code, r.text[:120])
+        return []
+    return [{"source": "pixabay", "get": p.get("largeImageURL") or p["webformatURL"],
+             "credit": f"Photo: {p.get('user') or ''} / Pixabay", "page": p.get("pageURL") or ""}
+            for p in r.json().get("hits", [])[:n]]
+
+
+def _unsplash(q, n):
+    """Unsplash wants its photos shown from its own links (not copied), the photographer named,
+    and its 'download' link called when a photo is used"""
+    h = {"Authorization": f"Client-ID {UNSPLASH_KEY}", "Accept-Version": "v1"}
+    r = requests.get("https://api.unsplash.com/search/photos", timeout=20, headers=h,
+                     params={"query": q, "per_page": n, "content_filter": "high"})
+    if not r.ok:
+        log("Unsplash", r.status_code, r.text[:120])
+        return []
     out = []
+    for p in r.json().get("results", [])[:n]:
+        try:
+            requests.get(p["links"]["download_location"], headers=h, timeout=15)
+        except (requests.RequestException, KeyError):
+            pass
+        u = p.get("user") or {}
+        out.append({"source": "unsplash", "link": p["urls"]["regular"],
+                    "credit": f"Photo: {u.get('name') or ''} / Unsplash",
+                    "page": (p.get("links") or {}).get("html") or ""})
+    return out
+
+
+def _wikimedia(q, n):
+    """Wikimedia Commons: no key needed; many photos ask for the author's name and the licence"""
+    r = requests.get("https://commons.wikimedia.org/w/api.php", timeout=25,
+                     headers={"User-Agent": "MedioraPosts/1.0 (own Facebook posts; github.com/JainEnclave)"},
+                     params={"action": "query", "format": "json", "generator": "search",
+                             "gsrsearch": f"{q} filetype:bitmap", "gsrnamespace": 6, "gsrlimit": n * 3,
+                             "prop": "imageinfo", "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 1080})
+    if not r.ok:
+        log("Wikimedia", r.status_code, r.text[:120])
+        return []
+    pages = sorted((r.json().get("query") or {}).get("pages", {}).values(), key=lambda x: x.get("index", 0))
+    out = []
+    for pg in pages:
+        ii = (pg.get("imageinfo") or [{}])[0]
+        if ii.get("mime") not in ("image/jpeg", "image/png") or min(ii.get("width", 0), ii.get("height", 0)) < 600:
+            continue
+        meta = ii.get("extmetadata") or {}
+        artist = _strip_html((meta.get("Artist") or {}).get("value"))[:80]
+        lic = _strip_html((meta.get("LicenseShortName") or {}).get("value"))[:40]
+        out.append({"source": "wikimedia", "get": ii.get("thumburl") or ii.get("url"),
+                    "credit": f"Photo: {artist or 'Wikimedia Commons'} / Wikimedia Commons" + (f", {lic}" if lic else ""),
+                    "page": ii.get("descriptionurl") or ""})
+        if len(out) == n:
+            break
+    return out
+
+
+def find_photos(query):
+    """about PHOTOS_TOTAL photos, shared between the sites that are set up"""
     q = (query or "").strip()[:80] or "spiritual"
-    if PEXELS_KEY:
+    sites = [f for f, ok in ((_unsplash, UNSPLASH_KEY), (_pixabay, PIXABAY_KEY), (_pexels, PEXELS_KEY),
+                             (_wikimedia, True)) if ok]
+    each = max(2, -(-PHOTOS_TOTAL // len(sites)))
+    out = []
+    for f in sites:
         try:
-            r = requests.get("https://api.pexels.com/v1/search", timeout=20,
-                             headers={"Authorization": PEXELS_KEY},
-                             params={"query": q, "per_page": PHOTOS_EACH, "orientation": "square"})
-            if r.ok:
-                for p in r.json().get("photos", [])[:PHOTOS_EACH]:
-                    out.append(("pexels", p["src"].get("large2x") or p["src"]["large"],
-                                p.get("photographer") or "", p.get("url") or ""))
-            else:
-                log("Pexels", r.status_code, r.text[:120])
-        except requests.RequestException as e:
-            log("Pexels", e)
-    if PIXABAY_KEY:
-        try:
-            r = requests.get("https://pixabay.com/api/", timeout=20,
-                             params={"key": PIXABAY_KEY, "q": q, "image_type": "photo", "safesearch": "true",
-                                     "per_page": max(3, PHOTOS_EACH)})
-            if r.ok:
-                for p in r.json().get("hits", [])[:PHOTOS_EACH]:
-                    out.append(("pixabay", p.get("largeImageURL") or p["webformatURL"],
-                                p.get("user") or "", p.get("pageURL") or ""))
-            else:
-                log("Pixabay", r.status_code, r.text[:120])
-        except requests.RequestException as e:
-            log("Pixabay", e)
+            out += f(q, each)
+        except (requests.RequestException, ValueError, KeyError) as e:
+            log(f.__name__, e)
     return out
 
 
 def save_photos(day, acc_id, slot, query, old):
-    """download the photos (Pixabay links do not last), make them 1080 px JPEG, keep them in Supabase"""
+    """Pixabay, Pexels and Wikimedia photos are made 1080 px JPEG and kept in Supabase (Pixabay links
+    do not last); Unsplash photos stay on Unsplash's own links, as Unsplash asks"""
     from PIL import Image, ImageOps
 
-    remove_photos([p["path"] for p in old or [] if p.get("path")])
+    remove_photos([p["path"] for p in old or [] if p.get("path") and not p["path"].startswith("ext:")])
     saved = []
     stamp = int(time.time())
-    for i, (src, url, credit, page) in enumerate(find_photos(query)):
+    for i, ph in enumerate(find_photos(query)):
+        item = {"source": ph["source"], "credit": ph["credit"], "page": ph["page"]}
+        if ph.get("link"):
+            saved.append({**item, "path": f"ext:{ph['source']}:{stamp}-{i}", "link": ph["link"]})
+            continue
         try:
-            r = requests.get(url, timeout=30)
+            r = requests.get(ph["get"], timeout=30,
+                             headers={"User-Agent": "MedioraPosts/1.0 (own Facebook posts)"})
             r.raise_for_status()
             im = ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert("RGB")
-            im.thumbnail((1080, 1080))
+            im.thumbnail((1600, 1600))
             buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=85)
+            im.save(buf, "JPEG", quality=86)
             path = f"{day}/{acc_id}-{slot}-{stamp}-{i}.jpg"
             up = storage("POST", f"object/{BUCKET}/{path}", data=buf.getvalue(),
                          headers={"Content-Type": "image/jpeg", "x-upsert": "true"})
             if not up.ok:
                 log("photo upload", up.status_code, up.text[:120])
                 continue
-            saved.append({"path": path, "source": src, "credit": credit, "page": page})
+            saved.append({**item, "path": path})
         except Exception as e:  # noqa: BLE001 - one bad photo must not stop the post
             log("photo", e)
     return saved
@@ -283,8 +349,8 @@ def cleanup_photos():
     old = sb("GET", "social_drafts", {"select": "id,photos", "for_date": f"lt.{cutoff}",
                                       "photos": "neq.[]", "limit": "200"})
     for d in old:
-        remove_photos([p["path"] for p in d.get("photos") or [] if p.get("path")])
-        sb("PATCH", "social_drafts", {"id": f"eq.{d['id']}"}, {"photos": [], "photo_pick": None})
+        remove_photos([p["path"] for p in d.get("photos") or [] if p.get("path") and not p["path"].startswith("ext:")])
+        sb("PATCH", "social_drafts", {"id": f"eq.{d['id']}"}, {"photos": [], "photo_pick": None, "photo_crop": None})
 
 
 # ------------------------------------------------------------------ writing --
@@ -402,7 +468,7 @@ def save(acc_id, day, slot, post):
         "account_id": acc_id, "for_date": day, "slot": slot, "body": post["body"],
         "card_line": post["card_line"], "status": "ready", "error": None, "updated_at": now(),
         "approved_at": None, "posted_at": None, "photos": photos,
-        "photo_pick": photos[0]["path"] if photos else None,
+        "photo_pick": photos[0]["path"] if photos else None, "photo_crop": None,
     }, prefer="resolution=merge-duplicates,return=representation")
 
 
@@ -467,6 +533,11 @@ def run_one(draft_id):
 
 
 def main():
+    if JOB.startswith("test_photos:"):
+        # only shows which photos would be found (nothing is saved)
+        for ph in find_photos(JOB[12:]):
+            log(ph["source"], ph["credit"], ph.get("get") or ph.get("link"))
+        return 0
     if JOB.startswith("draft:"):
         return run_one(JOB[6:])
     day = JOB[5:] if JOB.startswith("date:") else datetime.now(IST).date().isoformat()

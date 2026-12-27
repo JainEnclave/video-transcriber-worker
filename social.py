@@ -268,7 +268,7 @@ def _unsplash(q, n):
     return out
 
 
-def _wikimedia(q, n):
+def _wikimedia(q, n, again=True):
     """Wikimedia Commons: no key needed; many photos ask for the author's name and the licence"""
     r = requests.get("https://commons.wikimedia.org/w/api.php", timeout=25,
                      headers={"User-Agent": "MedioraPosts/1.0 (own Facebook posts; github.com/JainEnclave)"},
@@ -281,6 +281,9 @@ def _wikimedia(q, n):
     data = r.json()
     pages = sorted((data.get("query") or {}).get("pages", {}).values(), key=lambda x: x.get("index", 0))
     if not pages:
+        if again and "too-busy" in str(data.get("error", {}).get("code", "")):
+            time.sleep(5)  # Wikimedia's search is sometimes busy for a moment: ask once more
+            return _wikimedia(q, n, again=False)
         log("Wikimedia: nothing found", str(data)[:200])
     out = []
     for pg in pages:

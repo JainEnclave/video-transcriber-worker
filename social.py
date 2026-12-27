@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import io
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -21,6 +22,11 @@ from notify import notify
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 KEY = os.environ["SUPABASE_SERVICE_ROLE_KEY"].strip()
 GEMINI_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
+PEXELS_KEY = (os.environ.get("PEXELS_API_KEY") or "").strip()
+PIXABAY_KEY = (os.environ.get("PIXABAY_API_KEY") or "").strip()
+BUCKET = "social"
+PHOTOS_EACH = 3          # photos from each site for one post
+KEEP_PHOTO_DAYS = 7
 JOB = (os.environ.get("JOB_ID") or "").strip()
 H = {"apikey": KEY, "Authorization": f"Bearer {KEY}", "Content-Type": "application/json"}
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -149,6 +155,138 @@ def trends():
         return []
 
 
+# ------------------------------------------------------------------ length --
+def length_rule(acc):
+    lo, hi = acc.get("min_chars"), acc.get("max_chars")
+    if not lo and not hi:
+        return None
+    lo = int(lo or 0)
+    hi = int(hi or 0) or None
+    return lo, hi
+
+
+def in_range(n, rule):
+    lo, hi = rule
+    return n >= lo and (hi is None or n <= hi)
+
+
+def range_text(rule):
+    lo, hi = rule
+    if hi:
+        return f"{lo} to {hi} characters (about {lo // 6} to {hi // 5} Hindi words)"
+    return f"at least {lo} characters (about {lo // 6} Hindi words or more)"
+
+
+def fit_length(acc, post, rule):
+    """ask Gemini to make the post longer or shorter until the whole post (hashtag included) is in range"""
+    tag_len = len(acc.get("hashtag") or "") + 2 if (acc.get("hashtag_pos") or "none") != "none" else 0
+    for _ in range(3):
+        n = len(post["body"])
+        if in_range(n, rule):
+            return post
+        lo, hi = rule
+        goal = f"between {lo - tag_len} and {(hi or lo + 400) - tag_len} characters"
+        what = "LONGER: add depth, an example, a shloka with its meaning or one more point" if n < lo \
+            else "SHORTER: remove repetition, keep the best points"
+        prompt = f"""This Hindi Facebook post has {n - tag_len} characters. Rewrite it {what}, so that it has
+{goal}. Same voice, same subject, same opening line, plain text, Devanagari. Do not add hashtags.
+
+POST:
+{post["body"]}
+
+Answer ONLY with JSON: {{"body": "..."}}"""
+        data = gemini_json(prompt)
+        body = (data.get("body") or "").strip() if isinstance(data, dict) else ""
+        if len(body) < 50:
+            break
+        post = {**post, "body": place_hashtag(body, acc.get("hashtag"), acc.get("hashtag_pos"))}
+    log(f"{acc['name']}: length {len(post['body'])} still outside {rule}")
+    return post
+
+
+# ------------------------------------------------------------------ photos --
+def storage(method, path, **kw):
+    r = requests.request(method, f"{SUPABASE_URL}/storage/v1/{path}",
+                         headers={"apikey": KEY, "Authorization": f"Bearer {KEY}", **kw.pop("headers", {})},
+                         timeout=60, **kw)
+    return r
+
+
+def remove_photos(paths):
+    if paths:
+        storage("DELETE", f"object/{BUCKET}", json={"prefixes": list(paths)})
+
+
+def find_photos(query):
+    """up to PHOTOS_EACH photos from Pexels and from Pixabay: (source, image url, credit, page)"""
+    out = []
+    q = (query or "").strip()[:80] or "spiritual"
+    if PEXELS_KEY:
+        try:
+            r = requests.get("https://api.pexels.com/v1/search", timeout=20,
+                             headers={"Authorization": PEXELS_KEY},
+                             params={"query": q, "per_page": PHOTOS_EACH, "orientation": "square"})
+            if r.ok:
+                for p in r.json().get("photos", [])[:PHOTOS_EACH]:
+                    out.append(("pexels", p["src"].get("large2x") or p["src"]["large"],
+                                p.get("photographer") or "", p.get("url") or ""))
+            else:
+                log("Pexels", r.status_code, r.text[:120])
+        except requests.RequestException as e:
+            log("Pexels", e)
+    if PIXABAY_KEY:
+        try:
+            r = requests.get("https://pixabay.com/api/", timeout=20,
+                             params={"key": PIXABAY_KEY, "q": q, "image_type": "photo", "safesearch": "true",
+                                     "per_page": max(3, PHOTOS_EACH)})
+            if r.ok:
+                for p in r.json().get("hits", [])[:PHOTOS_EACH]:
+                    out.append(("pixabay", p.get("largeImageURL") or p["webformatURL"],
+                                p.get("user") or "", p.get("pageURL") or ""))
+            else:
+                log("Pixabay", r.status_code, r.text[:120])
+        except requests.RequestException as e:
+            log("Pixabay", e)
+    return out
+
+
+def save_photos(day, acc_id, slot, query, old):
+    """download the photos (Pixabay links do not last), make them 1080 px JPEG, keep them in Supabase"""
+    from PIL import Image, ImageOps
+
+    remove_photos([p["path"] for p in old or [] if p.get("path")])
+    saved = []
+    stamp = int(time.time())
+    for i, (src, url, credit, page) in enumerate(find_photos(query)):
+        try:
+            r = requests.get(url, timeout=30)
+            r.raise_for_status()
+            im = ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert("RGB")
+            im.thumbnail((1080, 1080))
+            buf = io.BytesIO()
+            im.save(buf, "JPEG", quality=85)
+            path = f"{day}/{acc_id}-{slot}-{stamp}-{i}.jpg"
+            up = storage("POST", f"object/{BUCKET}/{path}", data=buf.getvalue(),
+                         headers={"Content-Type": "image/jpeg", "x-upsert": "true"})
+            if not up.ok:
+                log("photo upload", up.status_code, up.text[:120])
+                continue
+            saved.append({"path": path, "source": src, "credit": credit, "page": page})
+        except Exception as e:  # noqa: BLE001 - one bad photo must not stop the post
+            log("photo", e)
+    return saved
+
+
+def cleanup_photos():
+    """photos of posts older than KEEP_PHOTO_DAYS are removed"""
+    cutoff = (datetime.now(IST) - timedelta(days=KEEP_PHOTO_DAYS)).date().isoformat()
+    old = sb("GET", "social_drafts", {"select": "id,photos", "for_date": f"lt.{cutoff}",
+                                      "photos": "neq.[]", "limit": "200"})
+    for d in old:
+        remove_photos([p["path"] for p in d.get("photos") or [] if p.get("path")])
+        sb("PATCH", "social_drafts", {"id": f"eq.{d['id']}"}, {"photos": [], "photo_pick": None})
+
+
 # ------------------------------------------------------------------ writing --
 def examples(acc_id):
     rows = sb("GET", "social_stats", {
@@ -192,6 +330,10 @@ def write_posts(acc, day, count, trend_list):
                "End the post with a short closing line and one or two emojis such as 🙏🏻 or 🔱.",
         "none": "Do not add hashtags.",
     }[acc.get("hashtag_pos") or "none"]
+    rule = length_rule(acc)
+    length_line = (f"\nLENGTH: each post must be {range_text(rule)}. The examples below are SHORTENED "
+                   "with '...'; the real posts are that long, so write full, detailed posts."
+                   if rule else "")
     trend_rule = ""
     if acc.get("use_trends") and trend_list:
         trend_rule = ("\nToday's trending searches in India: " + "; ".join(trend_list) +
@@ -200,7 +342,7 @@ def write_posts(acc, day, count, trend_list):
 (Devanagari script) for {day}.
 
 Subjects of this profile: {acc.get('topics') or ''}
-Style of this profile: {acc.get('style') or ''}
+Style of this profile: {acc.get('style') or ''}{length_line}
 
 These are the profile's own posts that got the MOST views. Write in the same voice, form, length and kind
 of opening line, so that people react the same way. Do NOT copy or lightly rephrase them: new subject or
@@ -223,8 +365,10 @@ Rules:
 
 For each post also give "card_line": one striking line from the post (8 to 25 words, no hashtag) for a
 picture card, with 1 to 3 key words wrapped in *stars*.
+And "photo_query": 2 to 4 ENGLISH words to search a stock-photo site for a photo that fits the post
+(things that can be photographed: e.g. "shiva statue", "temple oil lamp", "meditation sunrise", "galaxy").
 
-Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "..."}}]}}"""
+Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "...", "photo_query": "..."}}]}}"""
     data = gemini_json(prompt)
     posts = data.get("posts") if isinstance(data, dict) else data
     out = []
@@ -232,19 +376,33 @@ Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "..."}}]}}"""
         body = (p.get("body") or "").strip() if isinstance(p, dict) else ""
         if len(body) < 15:
             continue
-        out.append({
+        post = {
             "body": place_hashtag(body, acc.get("hashtag"), acc.get("hashtag_pos")),
             "card_line": (p.get("card_line") or "").replace("#", "").strip()[:400],
-        })
+            "photo_query": (p.get("photo_query") or "").strip()[:80],
+        }
+        out.append(post)
     if not out:
         raise RuntimeError("Gemini gave no usable post")
-    return out[:count]
+    out = out[:count]
+    if rule:
+        out = [fit_length(acc, p, rule) for p in out]
+    return out
+
+
+def old_photos(acc_id, day, slot):
+    rows = sb("GET", "social_drafts", {"select": "photos", "account_id": f"eq.{acc_id}",
+                                       "for_date": f"eq.{day}", "slot": f"eq.{slot}"})
+    return (rows[0].get("photos") if rows else None) or []
 
 
 def save(acc_id, day, slot, post):
+    photos = save_photos(day, acc_id, slot, post.get("photo_query"), old_photos(acc_id, day, slot))
     sb("POST", "social_drafts", {"on_conflict": "account_id,for_date,slot"}, {
         "account_id": acc_id, "for_date": day, "slot": slot, "body": post["body"],
         "card_line": post["card_line"], "status": "ready", "error": None, "updated_at": now(),
+        "approved_at": None, "posted_at": None, "photos": photos,
+        "photo_pick": photos[0]["path"] if photos else None,
     }, prefer="resolution=merge-duplicates,return=representation")
 
 
@@ -278,6 +436,10 @@ def run_day(day):
             problems.append(acc["name"])
             for slot in slots:
                 fail(acc["id"], day, slot, str(e))
+    try:
+        cleanup_photos()
+    except Exception as e:  # noqa: BLE001
+        log("photo cleanup", e)
     log(f"done: {made} post(s), problems: {problems}")
     if made:
         notify(None, "आज की posts तैयार हैं", f"{made} नई posts approval के लिए तैयार हैं।", "/")
@@ -295,10 +457,7 @@ def run_one(draft_id):
     acc = sb("GET", "social_accounts", {"select": "*", "id": f"eq.{d['account_id']}"})[0]
     try:
         post = write_posts(acc, d["for_date"], 1, trends() if acc.get("use_trends") else [])[0]
-        sb("PATCH", "social_drafts", {"id": f"eq.{draft_id}"}, {
-            "body": post["body"], "card_line": post["card_line"], "status": "ready", "error": None,
-            "updated_at": now(),
-        })
+        save(d["account_id"], d["for_date"], d["slot"], post)
         return 0
     except Exception as e:  # noqa: BLE001
         log(e)

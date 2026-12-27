@@ -27,7 +27,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Python packages
-        run: pip install --quiet requests pywebpush
+        run: pip install --quiet requests pywebpush Pillow
 
       - name: Write posts
         env:
@@ -35,5 +35,7 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
           JOB_ID: ${{ inputs.job_id }}
         run: python social.py

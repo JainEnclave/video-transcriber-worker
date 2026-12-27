@@ -1312,6 +1312,18 @@ Deno.serve(async (req) => {
         ]);
         if (acc.error) throw acc.error;
         if (drafts.error) throw drafts.error;
+        // photos of the posts: links that work for 6 hours
+        const paths = (drafts.data ?? []).flatMap((d) =>
+          ((d.photos ?? []) as { path?: string }[]).map((p) => p.path).filter((x): x is string => !!x),
+        );
+        const urls: Record<string, string> = {};
+        if (paths.length) {
+          const { data: signed } = await db.storage.from("social").createSignedUrls(paths, 6 * 3600);
+          for (const x of signed ?? []) if (x.path && x.signedUrl) urls[x.path] = x.signedUrl;
+        }
+        for (const d of drafts.data ?? []) {
+          d.photos = ((d.photos ?? []) as { path: string }[]).map((p) => ({ ...p, url: urls[p.path] ?? null }));
+        }
         const byDay: Record<string, { total: number; waiting: number }> = {};
         for (const d of days.data ?? []) {
           const x = (byDay[d.for_date] ??= { total: 0, waiting: 0 });
@@ -1333,6 +1345,13 @@ Deno.serve(async (req) => {
         if (typeof body.body === "string") f.body = body.body.slice(0, 20000);
         if (typeof body.card_line === "string") f.card_line = body.card_line.slice(0, 400);
         if (typeof body.use_picture === "boolean") f.use_picture = body.use_picture;
+        if (["none", "photo", "photo_line"].includes(String(body.picture_mode))) f.picture_mode = body.picture_mode;
+        if (typeof body.photo_pick === "string") {
+          const { data: cur } = await db.from("social_drafts").select("photos").eq("id", id).maybeSingle();
+          const ok = ((cur?.photos ?? []) as { path: string }[]).some((p) => p.path === body.photo_pick);
+          if (!ok) return json({ error: "This photo is not one of this post's photos" }, 400);
+          f.photo_pick = body.photo_pick;
+        }
         if (typeof body.post_link === "string") f.post_link = body.post_link.trim().slice(0, 500) || null;
         const st = String(body.status ?? "");
         if (["ready", "approved", "posted", "rejected"].includes(st)) {
@@ -1356,13 +1375,22 @@ Deno.serve(async (req) => {
             .from("social_drafts")
             .update({ status: "writing", error: null, updated_at: new Date().toISOString() })
             .eq("id", id)
-            .in("status", ["ready", "rejected", "error"])
+            .in("status", ["ready", "approved", "rejected", "error"])
             .select("id");
           if (error) throw error;
-          if (!data?.length) return json({ error: "Only a post that is not approved yet can be written again" }, 400);
+          if (!data?.length) return json({ error: "A posted post cannot be written again" }, 400);
           job = `draft:${id}`;
         } else {
           const date = /^\d{4}-\d{2}-\d{2}$/.test(String(body.date ?? "")) ? String(body.date) : istToday();
+          if (body.all === true) {
+            // write the whole day again: every post that is not posted yet (approved ones too)
+            const { error } = await db
+              .from("social_drafts")
+              .update({ status: "writing", error: null, updated_at: new Date().toISOString() })
+              .eq("for_date", date)
+              .neq("status", "posted");
+            if (error) throw error;
+          }
           job = `date:${date}`;
         }
         const err = await dispatch(job, "social.yml");
@@ -1384,6 +1412,13 @@ Deno.serve(async (req) => {
         if (["start", "end", "none"].includes(String(body.hashtag_pos))) f.hashtag_pos = body.hashtag_pos;
         if (typeof body.use_trends === "boolean") f.use_trends = body.use_trends;
         if (typeof body.active === "boolean") f.active = body.active;
+        for (const k of ["min_chars", "max_chars"]) {
+          if (body[k] === undefined) continue;
+          const n = Number(body[k]);
+          f[k] = body[k] === null || body[k] === "" || !Number.isFinite(n) || n <= 0 ? null : Math.min(20000, Math.round(n));
+        }
+        if (f.min_chars && f.max_chars && (f.min_chars as number) > (f.max_chars as number))
+          return json({ error: "The shortest length is more than the longest" }, 400);
         if (body.followers !== undefined)
           f.followers = Number.isFinite(Number(body.followers)) ? Math.max(0, Math.round(Number(body.followers))) : null;
         const { data, error } = await db.from("social_accounts").update(f).eq("id", id).select("*").maybeSingle();

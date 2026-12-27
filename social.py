@@ -278,7 +278,10 @@ def _wikimedia(q, n):
     if not r.ok:
         log("Wikimedia", r.status_code, r.text[:120])
         return []
-    pages = sorted((r.json().get("query") or {}).get("pages", {}).values(), key=lambda x: x.get("index", 0))
+    data = r.json()
+    pages = sorted((data.get("query") or {}).get("pages", {}).values(), key=lambda x: x.get("index", 0))
+    if not pages:
+        log("Wikimedia: nothing found", str(data)[:200])
     out = []
     for pg in pages:
         ii = (pg.get("imageinfo") or [{}])[0]

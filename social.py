@@ -14,6 +14,7 @@ import re
 import sys
 import io
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -167,8 +168,16 @@ def length_rule(acc):
     return lo, hi
 
 
-def in_range(n, rule):
+LENGTH_SLACK = 0.10      # a post may be 10% shorter or longer than its profile's range
+
+
+def ok_range(rule):
     lo, hi = rule
+    return int(lo * (1 - LENGTH_SLACK)), (int(hi * (1 + LENGTH_SLACK)) if hi else None)
+
+
+def in_range(n, rule):
+    lo, hi = ok_range(rule)
     return n >= lo and (hi is None or n <= hi)
 
 
@@ -180,18 +189,22 @@ def range_text(rule):
 
 
 def fit_length(acc, post, rule):
-    """ask Gemini to make the post longer or shorter until the whole post (hashtag included) is in range"""
+    """Only when the post is outside the range (with 10% slack): Gemini rewrites the WHOLE post longer
+    or shorter, keeping its meaning, its points and its form. No sentences are cut by code."""
     tag_len = len(acc.get("hashtag") or "") + 2 if (acc.get("hashtag_pos") or "none") != "none" else 0
-    for _ in range(3):
+    for _ in range(2):
         n = len(post["body"])
         if in_range(n, rule):
             return post
         lo, hi = rule
-        goal = f"between {lo - tag_len} and {(hi or lo + 400) - tag_len} characters"
-        what = "LONGER: add depth, an example, a shloka with its meaning or one more point" if n < lo \
-            else "SHORTER: remove repetition, keep the best points"
+        goal = f"between {lo - tag_len} and {(hi or lo + 300) - tag_len} characters"
+        what = ("LONGER: deepen the same points (explain more, an example, a shloka with its meaning); "
+                "do not add a new subject") if n < lo else \
+            ("SHORTER: say the same points in fewer words, remove repetition; keep EVERY point, "
+             "the numbering, the opening line and the closing line")
         prompt = f"""This Hindi Facebook post has {n - tag_len} characters. Rewrite it {what}, so that it has
-{goal}. Same voice, same subject, same opening line, plain text, Devanagari. Do not add hashtags.
+{goal}. Its meaning, message, structure (paragraphs, numbered points, question/answer form), voice,
+opening line and closing line must stay the same. Plain text, Devanagari. Do not add hashtags.
 
 POST:
 {post["body"]}
@@ -202,7 +215,7 @@ Answer ONLY with JSON: {{"body": "..."}}"""
         if len(body) < 50:
             break
         post = {**post, "body": place_hashtag(body, acc.get("hashtag"), acc.get("hashtag_pos"))}
-    log(f"{acc['name']}: length {len(post['body'])} still outside {rule}")
+    log(f"{acc['name']}: length {len(post['body'])} still outside {ok_range(rule)}")
     return post
 
 
@@ -388,6 +401,48 @@ def recent_lines(acc_id, day):
     return [re.sub(r"\s+", " ", r["body"] or "")[:120] for r in rows if r.get("body")]
 
 
+# Every post gets its own form and way of writing. The form turns with the date, the slot and the
+# profile, so two posts of a day never share one and the same profile gets a different form each day.
+LONG_FORMS = [
+    "एक सच्ची-सी लगने वाली घटना या अपना अनुभव ('कल एक साधक मिले...'), उससे निकली सीख",
+    "प्रश्न-उत्तर: किसी मित्र/पाठक का प्रश्न और उसका विस्तार से उत्तर",
+    "किसी श्लोक, चौपाई या सूत्र की व्याख्या: पहले मूल पंक्ति, फिर अर्थ, फिर आज के जीवन से जोड़",
+    "बिंदुवार बातें (जैसे 5 या 7 संकेत/तथ्य), हर बिंदु पर 2-4 पंक्तियाँ",
+    "पौराणिक कथा को अपने शब्दों में सुनाना और उसका छिपा अर्थ खोलना",
+    "आम धारणा बनाम सत्य: लोग क्या मानते हैं और असल में क्या है",
+    "आज के समय पर सीधी, थोड़ी तीखी टिप्पणी या व्यंग्य, फिर शास्त्र की दृष्टि",
+    "दो लोगों का संवाद (गुरु-शिष्य, पिता-पुत्र या दो मित्र) और अंत में सार",
+    "पाठक से सीधी बात, जैसे पत्र या मन की बात ('आप में से बहुत लोग पूछते हैं...')",
+    "एक साधना/अभ्यास का सरल तरीका, किन बातों का ध्यान रखें और किन गलतियों से बचें",
+]
+SHORT_FORMS = [
+    "दो पंक्ति की शायरी",
+    "चार पंक्ति की शायरी या कविता जैसी पंक्तियाँ",
+    "एक पंक्ति का गहरा विचार और उसके नीचे एक छोटी पंक्ति",
+    "कबीर/रहीम जैसे भाव का अपना दोहा-नुमा विचार (किसी कवि का असली दोहा नहीं)",
+    "छोटा-सा अनुभव या बात, 3-5 पंक्तियों में",
+    "भक्ति भरा नमन या स्तुति, 2-4 पंक्तियाँ, हर दिन किसी और ज्योतिर्लिंग/देवता/रूप पर",
+    "जीवन पर हल्की-सी चुटकी जो सोचने पर मजबूर करे",
+]
+
+HUMAN_RULES = """How to sound like the real person, not like AI (very important):
+- Copy the HABITS of the example posts: their spellings (for example "नही" without the dot, if they write it
+  so), their "....", "!!", "???", emojis and the way their lines break. Small imperfections are fine.
+- Mix short and long sentences. Some sentences may be incomplete, like people really write.
+- Do NOT use these AI habits: "आइए जानते हैं", "आइए समझते हैं", "गहराई में उतरें", "निष्कर्ष:" as a heading
+  (unless the examples use it), "यह केवल ... नहीं, बल्कि ...", "महत्वपूर्ण है कि", "अंततः", "संक्षेप में",
+  a heading on every part, the same opening pattern every day, many — dashes, bold or markdown.
+- Write as a person who believes and has lived this; no textbook tone, no "as an AI".
+- Each post must open in a fresh way (not "सावधान:" every time, not always a question)."""
+
+
+def forms_for(acc, day, count, long_profile):
+    forms = LONG_FORMS if long_profile else SHORT_FORMS
+    d = datetime.fromisoformat(day).toordinal()
+    seed = sum(ord(c) for c in acc["id"])
+    return [forms[(d * 3 + seed + k * (len(forms) // 2 + 1)) % len(forms)] for k in range(count)]
+
+
 def write_posts(acc, day, count, trend_list):
     ex = examples(acc["id"])
     ex_text = "\n\n".join(
@@ -403,6 +458,8 @@ def write_posts(acc, day, count, trend_list):
         "none": "Do not add hashtags.",
     }[acc.get("hashtag_pos") or "none"]
     rule = length_rule(acc)
+    forms = forms_for(acc, day, count, bool(rule))
+    form_lines = "\n".join(f"Post {k + 1}: {f}" for k, f in enumerate(forms))
     length_line = (f"\nLENGTH: each post must be {range_text(rule)}. The examples below are SHORTENED "
                    "with '...'; the real posts are that long, so write full, detailed posts."
                    if rule else "")
@@ -425,6 +482,12 @@ Posts already written in the last 3 weeks (do not repeat these subjects or openi
 {recent}
 {trend_rule}
 
+FORM of each post (each one is written in its own form and in its own way of speaking; if a form does
+not suit this profile's subjects, take the nearest form that suits them):
+{form_lines}
+
+{HUMAN_RULES}
+
 Rules:
 1. Each post is complete and ready to paste. Plain text: no markdown, no ** or headings with #.
 2. {tag_rule}
@@ -433,7 +496,7 @@ Rules:
 4. No health or medical claims as facts (no cures, no "this makes you younger"), no hate against any group,
    no fake quotes of real people.
 5. If you quote a shloka or a scripture, quote it correctly or do not quote it.
-6. The {count} posts must be on different subjects.
+6. The {count} posts must be on different subjects, and on subjects not written in the last 3 weeks.
 
 For each post also give "card_line": one striking line from the post (8 to 25 words, no hashtag) for a
 picture card, with 1 to 3 key words wrapped in *stars*.
@@ -491,23 +554,32 @@ def run_day(day):
     done = {(d["account_id"], d["slot"]) for d in have if d["status"] not in ("writing", "error")}
     trend_list = trends() if any(a.get("use_trends") for a in accounts) else []
     made, problems = 0, []
-    for acc in accounts:
+
+    def one(acc):
         slots = [s for s in SLOTS if (acc["id"], s) not in done]
         if not slots:
-            continue
+            return 0, None
         log(f"{acc['name']}: writing {len(slots)} post(s) for {day}")
         try:
             posts = write_posts(acc, day, len(slots), trend_list)
             for slot, post in zip(slots, posts):
                 save(acc["id"], day, slot, post)
-                made += 1
             for slot in slots[len(posts):]:
                 fail(acc["id"], day, slot, "Gemini wrote fewer posts. Press 'Write again'.")
+            log(f"{acc['name']}: done")
+            return len(posts), None
         except Exception as e:  # noqa: BLE001 - one profile's problem must not stop the others
             log(f"{acc['name']}: {e}")
-            problems.append(acc["name"])
             for slot in slots:
                 fail(acc["id"], day, slot, str(e))
+            return 0, acc["name"]
+
+    # all profiles at the same time, so the day's posts are ready in a few minutes
+    with ThreadPoolExecutor(max_workers=max(1, len(accounts))) as ex:
+        for n, bad in ex.map(one, accounts):
+            made += n
+            if bad:
+                problems.append(bad)
     try:
         cleanup_photos()
     except Exception as e:  # noqa: BLE001

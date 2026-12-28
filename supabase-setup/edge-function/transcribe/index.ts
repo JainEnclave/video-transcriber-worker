@@ -93,6 +93,24 @@ function detectPlatform(u: URL): string {
   return "other";
 }
 
+/** Morning posts. Safe without a login: it only starts the writing of today's MISSING posts,
+ * and at most once in 20 minutes. */
+async function cronSocial(): Promise<Response> {
+  const today = istToday();
+  const [{ count: active }, { count: have }, { data: last }] = await Promise.all([
+    db.from("social_accounts").select("id", { count: "exact", head: true }).eq("active", true),
+    db.from("social_drafts").select("id", { count: "exact", head: true }).eq("for_date", today).neq("status", "error"),
+    db.from("social_cron").select("last_at").eq("id", 1).maybeSingle(),
+  ]);
+  if ((have ?? 0) >= (active ?? 0) * 2) return json({ ok: true, skipped: "all posts are there" });
+  if (last?.last_at && Date.now() - new Date(last.last_at).getTime() < 20 * 60_000)
+    return json({ ok: true, skipped: "started a short time ago" });
+  await db.from("social_cron").upsert({ id: 1, last_at: new Date().toISOString() });
+  const err = await dispatch(`date:${today}`, "social.yml");
+  if (err) return json({ error: err }, 502);
+  return json({ ok: true, started: today });
+}
+
 async function dispatch(jobId: string, workflow = "transcribe.yml"): Promise<string | null> {
   const token = Deno.env.get("GITHUB_TOKEN");
   const repo = Deno.env.get("GITHUB_REPO");
@@ -871,6 +889,8 @@ Deno.serve(async (req) => {
 
   try {
     if (action === "login") return await login(req, String(body.pin ?? ""));
+    // called by Supabase itself every morning (pg_cron, SQL 18): writes only the day's missing posts
+    if (action === "cron_social") return await cronSocial();
 
     const me = await authenticate(String(body.token ?? ""));
     await cleanupIfDue();

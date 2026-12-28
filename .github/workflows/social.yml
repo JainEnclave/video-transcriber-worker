@@ -1,10 +1,8 @@
 name: Daily posts for Facebook profiles
 
-# Every day at about 9:00 India time: 2 new posts for each active profile (Posts tab in the app).
-# "Write again" / "Write the day's posts" in the app start it at once.
+# 2 new posts for each active profile (Posts tab in the app). Started every morning at 9:00 India time by
+# Supabase (pg_cron, SQL 18) - GitHub's own schedule came hours late - and by the buttons in the app.
 on:
-  schedule:
-    - cron: "31 3 * * *"
   workflow_dispatch:
     inputs:
       job_id:
@@ -18,7 +16,7 @@ permissions:
 jobs:
   write:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 

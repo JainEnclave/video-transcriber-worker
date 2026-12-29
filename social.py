@@ -162,7 +162,15 @@ def trends():
 
 
 # ------------------------------------------------------------------ length --
-def length_rule(acc):
+# A short post in one slot of a profile (Maadhav, 29 Dec 2026: अनहद प्रणव's post of about 1,250 characters
+# got 76,784 views): post 1 short, post 2 the profile's normal length. Keep the same in the app (Posts.tsx).
+SHORT_SLOT = {"anahad": (1, 1200, 1500)}
+
+
+def length_rule(acc, slot=None):
+    short = SHORT_SLOT.get(acc.get("id"))
+    if short and slot == short[0]:
+        return short[1], short[2]
     lo, hi = acc.get("min_chars"), acc.get("max_chars")
     if not lo and not hi:
         return None
@@ -466,7 +474,8 @@ def forms_for(acc, day, count, long_profile):
     return [forms[(d * 3 + seed + k * (len(forms) // 2 + 1)) % len(forms)] for k in range(count)]
 
 
-def write_posts(acc, day, count, trend_list):
+def write_posts(acc, day, count, trend_list, slots=None):
+    slots = list(slots or range(1, count + 1))
     ex = examples(acc["id"])
     ex_text = "\n\n".join(
         f"--- उदाहरण {i + 1} (views {r['views']:,}, engagement {r.get('engagement') or 0:,}, "
@@ -480,6 +489,7 @@ def write_posts(acc, day, count, trend_list):
                "End the post with a short closing line and one or two emojis such as 🙏🏻 or 🔱.",
         "none": "Do not add hashtags.",
     }[acc.get("hashtag_pos") or "none"]
+    rules = [length_rule(acc, sl) for sl in slots[:count]]
     rule = length_rule(acc)
     forms = forms_for(acc, day, count, bool(rule))
     style = style_examples(acc["id"], day)
@@ -492,9 +502,15 @@ def write_posts(acc, day, count, trend_list):
     if acc["id"] == SHIV_ACCOUNT:
         shiv_ex = "\n\n" + SHIV_NOTE + shiv_ex
     form_lines = "\n".join(f"Post {k + 1}: {f}" for k, f in enumerate(forms))
-    length_line = (f"\nLENGTH: each post must be {range_text(rule)}. The examples below are SHORTENED "
-                   "with '...'; the real posts are that long, so write full, detailed posts."
-                   if rule else "")
+    if rule and len(set(rules)) > 1:
+        length_line = ("\nLENGTH (each post has its own): " +
+                       "; ".join(f"Post {k + 1} must be {range_text(r)}" for k, r in enumerate(rules) if r) +
+                       ". A short post is complete in itself: question, 2 lines of opening, 3 points, one "
+                       "striking closing line. The examples below are SHORTENED with '...'.")
+    else:
+        length_line = (f"\nLENGTH: each post must be {range_text(rule)}. The examples below are SHORTENED "
+                       "with '...'; the real posts are that long, so write full, detailed posts."
+                       if rule else "")
     trend_rule = ""
     if acc.get("use_trends") and trend_list:
         trend_rule = ("\nToday's trending searches in India: " + "; ".join(trend_list) +
@@ -552,8 +568,7 @@ Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "...", "photo_q
     if not out:
         raise RuntimeError("Gemini gave no usable post")
     out = out[:count]
-    if rule:
-        out = [fit_length(acc, p, rule) for p in out]
+    out = [fit_length(acc, p, r) if r else p for p, r in zip(out, rules + [rule] * len(out))]
     return out
 
 
@@ -593,7 +608,7 @@ def run_day(day):
             return 0, None
         log(f"{acc['name']}: writing {len(slots)} post(s) for {day}")
         try:
-            posts = write_posts(acc, day, len(slots), trend_list)
+            posts = write_posts(acc, day, len(slots), trend_list, slots)
             for slot, post in zip(slots, posts):
                 save(acc["id"], day, slot, post)
             for slot in slots[len(posts):]:
@@ -632,7 +647,7 @@ def run_one(draft_id):
     d = rows[0]
     acc = sb("GET", "social_accounts", {"select": "*", "id": f"eq.{d['account_id']}"})[0]
     try:
-        post = write_posts(acc, d["for_date"], 1, trends() if acc.get("use_trends") else [])[0]
+        post = write_posts(acc, d["for_date"], 1, trends() if acc.get("use_trends") else [], [d["slot"]])[0]
         save(d["account_id"], d["for_date"], d["slot"], post)
         return 0
     except Exception as e:  # noqa: BLE001

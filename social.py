@@ -54,6 +54,9 @@ def log(*a):
 def sb(method, table, params=None, body=None, prefer="return=representation"):
     r = requests.request(method, f"{SUPABASE_URL}/rest/v1/{table}", headers={**H, "Prefer": prefer},
                          params=params, json=body, timeout=30)
+    if r.status_code == 400 and isinstance(body, dict) and "photo_more" in body and "photo_more" in r.text:
+        # SQL 22 not run yet: save without the 2nd/3rd photo column
+        return sb(method, table, params, {k: v for k, v in body.items() if k != "photo_more"}, prefer)
     r.raise_for_status()
     return r.json() if r.text else []
 
@@ -380,7 +383,8 @@ def cleanup_photos():
                                       "photos": "neq.[]", "limit": "200"})
     for d in old:
         remove_photos([p["path"] for p in d.get("photos") or [] if p.get("path") and not p["path"].startswith("ext:")])
-        sb("PATCH", "social_drafts", {"id": f"eq.{d['id']}"}, {"photos": [], "photo_pick": None, "photo_crop": None})
+        sb("PATCH", "social_drafts", {"id": f"eq.{d['id']}"}, {"photos": [], "photo_pick": None, "photo_crop": None,
+                                                         "photo_more": []})
 
 
 # ------------------------------------------------------------------ writing --
@@ -584,7 +588,7 @@ def save(acc_id, day, slot, post):
         "account_id": acc_id, "for_date": day, "slot": slot, "body": post["body"],
         "card_line": post["card_line"], "status": "ready", "error": None, "updated_at": now(),
         "approved_at": None, "posted_at": None, "photos": photos,
-        "photo_pick": photos[0]["path"] if photos else None, "photo_crop": None,
+        "photo_pick": photos[0]["path"] if photos else None, "photo_crop": None, "photo_more": [],
     }, prefer="resolution=merge-duplicates,return=representation")
 
 

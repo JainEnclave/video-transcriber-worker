@@ -1390,6 +1390,31 @@ Deno.serve(async (req) => {
           crop.h = Math.min(crop.h, 1 - crop.y);
           f.photo_crop = crop;
         }
+        // 2nd and 3rd photo of the post: [{path, crop}], each one of this post's photos
+        if (Array.isArray(body.photo_more)) {
+          const { data: cur } = await db.from("social_drafts").select("photos,photo_pick").eq("id", id).maybeSingle();
+          const paths = new Set(((cur?.photos ?? []) as { path: string }[]).map((p) => p.path));
+          const first = String(f.photo_pick ?? cur?.photo_pick ?? "");
+          const more: { path: string; crop: Record<string, number> | null }[] = [];
+          for (const x of (body.photo_more as unknown[]).slice(0, 2)) {
+            const o = (x ?? {}) as Record<string, unknown>;
+            const path = String(o.path ?? "");
+            if (!paths.has(path) || path === first || more.some((m) => m.path === path))
+              return json({ error: "This photo is not one of this post's photos" }, 400);
+            let crop: Record<string, number> | null = null;
+            if (o.crop && typeof o.crop === "object") {
+              const c = o.crop as Record<string, unknown>;
+              const n = (k: string) => Math.min(1, Math.max(0, Number(c[k])));
+              crop = { x: n("x"), y: n("y"), w: n("w"), h: n("h") };
+              if (Object.values(crop).some((v) => !Number.isFinite(v)) || crop.w < 0.02 || crop.h < 0.02)
+                return json({ error: "This crop is not right" }, 400);
+              crop.w = Math.min(crop.w, 1 - crop.x);
+              crop.h = Math.min(crop.h, 1 - crop.y);
+            }
+            more.push({ path, crop });
+          }
+          f.photo_more = more;
+        }
         if (typeof body.post_link === "string") f.post_link = body.post_link.trim().slice(0, 500) || null;
         const st = String(body.status ?? "");
         if (["ready", "approved", "posted", "rejected"].includes(st)) {

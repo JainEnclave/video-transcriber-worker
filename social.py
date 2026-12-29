@@ -86,6 +86,9 @@ def place_hashtag(body, tag, pos):
         tag = "#" + tag
     key = _loose(tag)
     # remove the tag wherever Gemini put it, also a slightly wrong spelling of it
+    # a line that is only this tag goes away whole (no empty line is left), then the tag anywhere else
+    body = re.sub(r"^[ \t]*(#[^\s#]+)[ \t]*\n", lambda m: "" if _loose(m.group(1)) == key else m.group(0),
+                  body, flags=re.M)
     body = re.sub(r"#[^\s#]+", lambda m: "" if _loose(m.group(0)) == key else m.group(0), body)
     body = re.sub(r"[ \t]{2,}", " ", body)
     body = re.sub(r"[ \t]+\n", "\n", body).strip()
@@ -436,6 +439,45 @@ HUMAN_RULES = """How to sound like the real person, not like AI (very important)
 - Each post must open in a fresh way (not "सावधान:" every time, not always a question)."""
 
 
+# सत्य कहूं तो: every question-answer or dialogue post is a "शिव महाकाल संवाद" - शिव asks deep, subtle
+# questions and महाकाल answers - with #शिव_महाकाल_संवाद and the next number of the series on top.
+SHIV_ACCOUNT = "satya"
+SHIV_TAG = "#शिव_महाकाल_संवाद"
+SHIV_FIRST_NUMBER = 8          # the profile's own posts reach #शिव_महाकाल_संवाद 7
+SHIV_FORM = ("शिव महाकाल संवाद: शिव (एक जिज्ञासु साधक) बहुत गहरे और गूढ़ प्रश्न पूछता है और महाकाल उत्तर देते "
+             "हैं। या तो 'शिव:' / 'महाकाल:' वाली सीधी बातचीत, या कथा के बीच उद्धरण चिह्नों में संवाद। "
+             "महाकाल के उत्तर में शास्त्र या श्लोक और उसका भावार्थ, और आज के जीवन का उदाहरण; बीच-बीच में शिव "
+             "उलझे, फिर समझे। अंत किसी गहरी बात पर, जैसे 'आई समझ में....' या 'क्रमश:' के बिना पूरी बात।")
+
+
+def shiv_number():
+    rows = sb("GET", "social_drafts", {"select": "id", "account_id": f"eq.{SHIV_ACCOUNT}",
+                                       "body": f"like.*{SHIV_TAG}*", "status": "in.(ready,approved,posted)"})
+    return SHIV_FIRST_NUMBER + len(rows)
+
+
+def shiv_header(body, number):
+    """#शिव_महाकाल_संवाद N as the first line of the post (the profile's own hashtag is put above it later)"""
+    body = re.sub(r"^[ \t]*#शिव_महाकाल_संवाद[^\n]*\n?", "", (body or "").strip(), flags=re.M)
+    body = re.sub(r"\n{3,}", "\n\n", body).strip()
+    return f"{SHIV_TAG} {number}\n{body}"
+
+
+def forms_with_shiv(acc, forms):
+    if acc["id"] != SHIV_ACCOUNT:
+        return forms
+    out, used = [], False
+    for f in forms:
+        if f.startswith(("प्रश्न-उत्तर", "दो लोगों का संवाद")):
+            if used:  # one शिव महाकाल संवाद a day is enough: the other post takes a plain form
+                f = next(x for x in LONG_FORMS if not x.startswith(("प्रश्न-उत्तर", "दो लोगों का संवाद"))
+                         and x not in forms)
+            else:
+                f, used = SHIV_FORM, True
+        out.append(f)
+    return out
+
+
 def forms_for(acc, day, count, long_profile):
     forms = LONG_FORMS if long_profile else SHORT_FORMS
     d = datetime.fromisoformat(day).toordinal()
@@ -458,7 +500,14 @@ def write_posts(acc, day, count, trend_list):
         "none": "Do not add hashtags.",
     }[acc.get("hashtag_pos") or "none"]
     rule = length_rule(acc)
-    forms = forms_for(acc, day, count, bool(rule))
+    forms = forms_with_shiv(acc, forms_for(acc, day, count, bool(rule)))
+    shiv_ex = ""
+    if SHIV_FORM in forms:
+        rows = sb("GET", "social_stats", {"select": "text", "account_id": f"eq.{acc['id']}",
+                                          "source": "eq.shiv_form", "limit": "3"})
+        shiv_ex = "\n\nExamples of this profile's own शिव महाकाल संवाद (for the post with that form only; " \
+                  "new subject, same voice):\n" + "\n\n".join(f"--- संवाद {i + 1} ---\n{r['text'][:2600]}"
+                                                         for i, r in enumerate(rows))
     form_lines = "\n".join(f"Post {k + 1}: {f}" for k, f in enumerate(forms))
     length_line = (f"\nLENGTH: each post must be {range_text(rule)}. The examples below are SHORTENED "
                    "with '...'; the real posts are that long, so write full, detailed posts."
@@ -484,7 +533,7 @@ Posts already written in the last 3 weeks (do not repeat these subjects or openi
 
 FORM of each post (each one is written in its own form and in its own way of speaking; if a form does
 not suit this profile's subjects, take the nearest form that suits them):
-{form_lines}
+{form_lines}{shiv_ex}
 
 {HUMAN_RULES}
 
@@ -520,8 +569,20 @@ Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "...", "photo_q
     if not out:
         raise RuntimeError("Gemini gave no usable post")
     out = out[:count]
+    if SHIV_FORM in forms:
+        k = forms.index(SHIV_FORM)
+        if k < len(out):
+            out[k] = {**out[k], "body": place_hashtag(shiv_header(out[k]["body"], shiv_number()),
+                                                      acc.get("hashtag"), acc.get("hashtag_pos"))}
     if rule:
         out = [fit_length(acc, p, rule) for p in out]
+        if SHIV_FORM in forms:
+            k = forms.index(SHIV_FORM)
+            if k < len(out):  # the rewrite for length may have moved the header: put it back in its place
+                num = re.search(re.escape(SHIV_TAG) + r"\s*(\d+)", out[k]["body"])
+                out[k] = {**out[k], "body": place_hashtag(
+                    shiv_header(out[k]["body"], int(num.group(1)) if num else shiv_number()),
+                    acc.get("hashtag"), acc.get("hashtag_pos"))}
     return out
 
 

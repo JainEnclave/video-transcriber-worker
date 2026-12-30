@@ -1,0 +1,10 @@
+name: test voices
+on: workflow_dispatch
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q edge-tts
+      - run: python tools/test_voices.py

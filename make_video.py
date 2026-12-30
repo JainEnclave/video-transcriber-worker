@@ -389,6 +389,93 @@ def split_sentences(script):
     return [p.strip() for p in parts if p and p.strip()]
 
 
+# ---------------------------------------------------------- dialogue ----
+# "नाम:" / "नाम (धीरे से):" at the start of a line = who speaks. The name is not spoken; the "(…)" with
+# the name is removed. It is a conversation when at least 2 names are found and one of them starts at
+# least 2 lines (so a single "निष्कर्ष:" stays a normal line). In the app every name can be set to a
+# voice or to "story" (then that line is read as it is, e.g. "स्थान:"). Lines without a name are the story
+# (the main voice). A name alone on its line: the next lines are in that voice until a blank line, a
+# line of only - * _ ━, or the next name. "नाम: बात" on one line: only that line (or its open quote). Keep the same rules in the app (VideoMaker.tsx, dialogueSpeakers).
+LABEL = re.compile(r"^\s*([^\s:：()（）\"“”'।॥.,!?\-*>0-9][^:：()（）\"“”'।॥.,!?\n]{0,30}?)\s*"
+                   r"(?:[(（][^)）\n]{0,60}[)）])?\s*[:：]\s*(.*)$")
+SEPARATOR = re.compile(r"^\s*[-*_━=~.]{3,}\s*$")
+VOICE_KINDS = ("male", "male_deep", "female", "female_soft")
+
+
+def _join_open_brackets(lines):
+    """'महाकाल (नेत्र खोलते हुए, मंद मुस्कान' + 'के साथ):' -> one line."""
+    out = []
+    for ln in lines:
+        if out and out[-1].count("(") > out[-1].count(")") and len(out[-1]) < 120:
+            out[-1] = out[-1].rstrip() + " " + ln.strip()
+        else:
+            out.append(ln)
+    return out
+
+
+def dialogue_segments(script, chosen=None):
+    """[(speaker or None, text)] in order, and the list of speakers (first-seen order)."""
+    lines = _join_open_brackets(script.replace("\r", "").split("\n"))
+    found = []
+    for ln in lines:
+        m = LABEL.match(ln)
+        if m and len(m.group(1).split()) <= 3:
+            found.append(m.group(1).strip())
+    names = list(dict.fromkeys(found))
+    if len(names) < 2 or max(found.count(n) for n in names) < 2:
+        return [(None, script)], []
+    if chosen:  # chosen in the app: "story" = not a speaker (the line is read as it is)
+        speakers = [n for n in names if chosen.get(n) in VOICE_KINDS]
+    else:
+        speakers = names
+    if len(speakers) < 2:
+        return [(None, script)], []
+    segs, cur, buf = [], None, []
+    inline = False  # the name and the words on one line: only that line (or an open quote) is theirs
+
+    def flush():
+        if buf:
+            segs.append((cur, "\n".join(buf)))
+            buf.clear()
+
+    def quote_open():
+        t = "\n".join(buf)
+        return t.count("“") > t.count("”") or t.count('"') % 2 == 1
+    for ln in lines:
+        m = LABEL.match(ln)
+        name = m.group(1).strip() if m else None
+        if name in speakers:
+            flush()
+            cur = name
+            inline = bool(m.group(2).strip())
+            if inline:
+                buf.append(m.group(2).strip())
+        elif not ln.strip() or SEPARATOR.match(ln):
+            flush()
+            cur = None
+        else:
+            if cur is not None and inline and not quote_open():
+                flush()
+                cur = None  # a story line after "नाम: बात"
+            buf.append(ln)
+    flush()
+    return [(sp, t) for sp, t in segs if t.strip()], speakers
+
+
+def speaker_voice(job, speaker, speakers):
+    """(Microsoft voice, pitch) for one speaker. Chosen in the app, or: main voice, its deeper/softer
+    copy, then the other voice and its copy."""
+    male, female, _font = LANGS[lang_of(job)]
+    main_male = job["voice"] != "ai_female"
+    chosen = (job.get("speaker_voices") or {}).get(speaker) if speaker else None
+    if chosen not in VOICE_KINDS:
+        order = (["male", "male_deep", "female", "female_soft"] if main_male
+                 else ["female", "female_soft", "male", "male_deep"])
+        chosen = order[speakers.index(speaker) % 4] if speaker in speakers else order[0]
+    return {"male": (male, "+0Hz"), "male_deep": (male, "-14Hz"),
+            "female": (female, "+0Hz"), "female_soft": (female, "+10Hz")}[chosen]
+
+
 def group_scenes(sentences, max_words):
     """Join whole sentences into groups of up to max_words. A sentence is never cut."""
     groups, cur, n = [], [], 0
@@ -584,11 +671,11 @@ def download_candidate(c, quality, base):
 
 
 # ------------------------------------------------------------- narration --
-async def _edge_tts(text, voice, out_path, rate="+0%"):
+async def _edge_tts(text, voice, out_path, rate="+0%", pitch="+0Hz"):
     import edge_tts
 
     words = []
-    com = edge_tts.Communicate(text, voice, rate=rate, boundary="WordBoundary")
+    com = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, boundary="WordBoundary")
     with open(out_path, "wb") as fh:
         async for ch in com.stream():
             if ch["type"] == "audio":
@@ -598,11 +685,11 @@ async def _edge_tts(text, voice, out_path, rate="+0%"):
     return words
 
 
-def tts_ai(text, voice, out_path, rate="+0%"):
+def tts_ai(text, voice, out_path, rate="+0%", pitch="+0Hz"):
     last = None
     for attempt in range(4):
         try:
-            return asyncio.run(_edge_tts(text, voice, out_path, rate))
+            return asyncio.run(_edge_tts(text, voice, out_path, rate, pitch))
         except Exception as e:  # noqa: BLE001
             last = e
             log(f"edge-tts retry {attempt + 1}: {e}")
@@ -611,14 +698,14 @@ def tts_ai(text, voice, out_path, rate="+0%"):
 
 
 
-def spoken_whole(text, voice, out_path, rate, idx=0):
+def spoken_whole(text, voice, out_path, rate, idx=0, pitch="+0Hz"):
     """Microsoft's voice sometimes comes back cut short when it is busy, and then words go missing
     in the video. Check every sentence: each word should have been spoken and the audio should
     last until the last word ends. If not, ask again (up to 4 times) and keep the most complete one."""
     n_words = len(text.split())
     best = None
     for attempt in range(4):
-        words = tts_ai(text, voice, out_path, rate)
+        words = tts_ai(text, voice, out_path, rate, pitch)
         try:
             dur = media_duration(out_path)
         except Exception:  # noqa: BLE001
@@ -1676,7 +1763,15 @@ def main():
             if not job.get("script"):
                 sb_update(script="\n".join(s[2] for s in segs))
         else:
-            sentences = split_sentences(job["script"])
+            # a conversation: every speaker in own voice, the names not spoken
+            segs, speakers = dialogue_segments(job["script"], job.get("speaker_voices") or None)
+            sentences, sent_speaker = [], []
+            for sp, seg_text in segs:
+                for sent in split_sentences(seg_text):
+                    sentences.append(sent)
+                    sent_speaker.append(sp)
+            if speakers:
+                log("conversation:", ", ".join(f"{n}={speaker_voice(job, n, speakers)}" for n in speakers))
             if not sentences:
                 raise RuntimeError("The script is empty")
             sample = None
@@ -1696,7 +1791,10 @@ def main():
             def speak(i):
                 t = sentences[i]
                 raw = work / f"a{i:04d}.{'mp3' if sample is None else 'wav'}"
-                if sample is None:
+                if sample is None and speakers:
+                    v, pitch = speaker_voice(job, sent_speaker[i], speakers)
+                    words = spoken_whole(t, v, raw, speech_rate(job), i, pitch)
+                elif sample is None:
                     words = spoken_whole(t, voice_name(job), raw, speech_rate(job), i)
                 else:
                     words = tts_clone(t, sample, raw)
@@ -1733,6 +1831,8 @@ def main():
                 offset += d
                 if i < len(sentences) - 1:
                     pd = 0.8 if i in para_ends else pause_after(sent)
+                    if speakers and sent_speaker[i] != sent_speaker[i + 1]:
+                        pd = max(pd, 0.55)  # the other one starts speaking
                     if pd not in pauses:
                         pauses[pd] = work / f"pause_{int(pd * 100)}.wav"
                         run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono",

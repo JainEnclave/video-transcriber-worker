@@ -1972,7 +1972,17 @@ Deno.serve(async (req) => {
           logo_pos: LOGO_POSITIONS.includes(String(body.logo_pos)) ? String(body.logo_pos) : "top_right",
           end_text: String(body.end_text ?? "").trim().slice(0, 80) || null,
           source_transcript_id: typeof body.source_transcript_id === "string" ? body.source_transcript_id : null,
-        };
+        } as Record<string, unknown>;
+        // a conversation: the voice of every speaker (only when there is one; needs SQL 23)
+        if (body.speaker_voices && typeof body.speaker_voices === "object" && !Array.isArray(body.speaker_voices)) {
+          const sv: Record<string, string> = {};
+          for (const [k, v] of Object.entries(body.speaker_voices as Record<string, unknown>).slice(0, 8)) {
+            const name = String(k).trim().slice(0, 40);
+            const kind = String(v);
+            if (name && ["male", "male_deep", "female", "female_soft", "story"].includes(kind)) sv[name] = kind;
+          }
+          if (Object.keys(sv).length) row.speaker_voices = sv;
+        }
         const { error } = await db.from("videos").insert(row);
         if (error) {
           await giveBackQuota(jobId);

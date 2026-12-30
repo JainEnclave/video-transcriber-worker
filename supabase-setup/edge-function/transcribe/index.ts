@@ -142,6 +142,7 @@ async function geminiText(
   models = GEMINI_MODELS,
   extraParts: Record<string, unknown>[] = [],
   budgetMs = 120_000,
+  temperature?: number,
 ): Promise<string> {
   const key = Deno.env.get("GEMINI_API_KEY");
   if (!key) throw new Error("GEMINI_API_KEY secret not found in Supabase");
@@ -162,7 +163,7 @@ async function geminiText(
         body: JSON.stringify({
           contents: [{ role: "user", parts: [...extraParts, { text: prompt }] }],
           generationConfig: {
-            temperature: extraParts.length ? 0.2 : 0.8,
+            temperature: temperature ?? (extraParts.length ? 0.2 : 0.8),
             maxOutputTokens: 16384,
             ...(noThink ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
           },
@@ -1159,6 +1160,40 @@ Deno.serve(async (req) => {
           return json({ error: err }, 502);
         }
         return json({ ok: true });
+      }
+
+      // Translator (admin): one piece of text (up to 6000 letters) or one page picture
+      case "translate": {
+        if (!me.isAdmin) return json({ error: "Only the admin can use the translator" }, 403);
+        const to = String(body.to ?? "");
+        const from = String(body.from ?? "auto");
+        if (!VIDEO_LANGS.includes(to)) return json({ error: "Choose the language to translate into" }, 400);
+        const fromName = VIDEO_LANGS.includes(from) ? LANG_NAMES[from] : null;
+        const text = String(body.text ?? "").trim();
+        const image = typeof body.image === "string" ? body.image : "";
+        if (!text && !image) return json({ error: "Nothing to translate" }, 400);
+        if (text.length > 6000) return json({ error: "Too long: send at most 6000 letters at a time" }, 400);
+        if (image.length > 5_500_000) return json({ error: "The page picture is too big" }, 400);
+        const style =
+          body.style === "word"
+            ? "Translate word to word: keep the original order and every word as close as the target " +
+              "language allows; do not add, drop or explain anything."
+            : "Translate by meaning: keep the full sense, tone and feeling, in simple natural everyday " +
+              "language a reader of that language speaks; do not add, drop or explain anything.";
+        const prompt =
+          `${image ? "Read all the text in this page picture and translate it" : "Translate the text below"}` +
+          `${fromName ? ` from ${fromName}` : ""} into ${LANG_NAMES[to]}.\n${style}\n` +
+          "Keep the line breaks, paragraphs, lists, numbers, names, hashtags and emojis as they are. " +
+          "Keep verses in Sanskrit as they are and put their translation after them. " +
+          "Reply with the translation only: no title, no notes, no quotes around it." +
+          (text ? `\n\nTEXT:\n${text}` : "");
+        const parts = image ? [{ inlineData: { mimeType: "image/jpeg", data: image } }] : [];
+        // in the background (the app asks for the result), so a dropped mobile connection does not lose it
+        return startAiJob(async () => {
+          const out = await geminiText(prompt, GEMINI_MODELS, parts, 120_000, 0.2);
+          await logActivity(me, "translate", { to, letters: text.length, image: !!image });
+          return { text: out };
+        });
       }
 
       // rewrite a transcript for sharing (shorter / longer / new wording / hashtags / language)

@@ -1193,7 +1193,10 @@ Deno.serve(async (req) => {
           "Keep verses in Sanskrit as they are and put their translation after them. " +
           "Reply with the translation only: no title, no notes, no quotes around it." +
           (text ? `\n\nTEXT:\n${text}` : "");
-        const parts = image ? [{ inlineData: { mimeType: "image/jpeg", data: image } }] : [];
+        const mime = ["image/png", "image/webp", "image/heic", "image/heif"].includes(String(body.mime))
+          ? String(body.mime)
+          : "image/jpeg";
+        const parts = image ? [{ inlineData: { mimeType: mime, data: image } }] : [];
         // in the background (the app asks for the result), so a dropped mobile connection does not lose it
         return startAiJob(async () => {
           const out = await geminiText(prompt, GEMINI_MODELS, parts, 120_000, 0.2);
@@ -1861,7 +1864,13 @@ Deno.serve(async (req) => {
               if (total > 18 * 1024 * 1024)
                 throw new HttpError(400, "The files are too big together (over 18 MB). Send fewer pages at a time.");
               const ext = p.split(".").pop()!.toLowerCase();
-              const mime = ext === "pdf" ? "application/pdf" : ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : "image/jpeg";
+              const mime =
+                ext === "pdf" ? "application/pdf"
+                : ext === "png" ? "image/png"
+                : ext === "webp" ? "image/webp"
+                : ext === "heic" ? "image/heic"
+                : ext === "heif" ? "image/heif"
+                : "image/jpeg";
               parts.push({ inline_data: { mime_type: mime, data: toBase64(bytes) } });
             }
             const raw = await geminiText(

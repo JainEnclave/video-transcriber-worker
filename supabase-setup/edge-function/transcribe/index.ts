@@ -1167,7 +1167,8 @@ Deno.serve(async (req) => {
         if (!me.isAdmin) return json({ error: "Only the admin can use the translator" }, 403);
         const to = String(body.to ?? "");
         const from = String(body.from ?? "auto");
-        if (!VIDEO_LANGS.includes(to)) return json({ error: "Choose the language to translate into" }, 400);
+        const same = to === "same"; // only read the text of a picture, no translation
+        if (!same && !VIDEO_LANGS.includes(to)) return json({ error: "Choose the language to translate into" }, 400);
         const fromName = VIDEO_LANGS.includes(from) ? LANG_NAMES[from] : null;
         const text = String(body.text ?? "").trim();
         const image = typeof body.image === "string" ? body.image : "";
@@ -1180,8 +1181,13 @@ Deno.serve(async (req) => {
               "language allows; do not add, drop or explain anything."
             : "Translate by meaning: keep the full sense, tone and feeling, in simple natural everyday " +
               "language a reader of that language speaks; do not add, drop or explain anything.";
-        const prompt =
-          `${image ? "Read all the text in this page picture and translate it" : "Translate the text below"}` +
+        if (same && !image) return json({ error: "Choose a language to translate into" }, 400);
+        const prompt = same
+          ? "Read ALL the text in this picture (a photo, screenshot or scanned page), in order, exactly as " +
+            "written, in its own language and script. Do not translate, summarize or add anything. Keep " +
+            "headings, paragraphs, lists and line breaks; ignore buttons, icons and app menus in screenshots. " +
+            "Reply with the text only."
+          : `${image ? "Read all the text in this picture (a photo, screenshot or page) and translate it" : "Translate the text below"}` +
           `${fromName ? ` from ${fromName}` : ""} into ${LANG_NAMES[to]}.\n${style}\n` +
           "Keep the line breaks, paragraphs, lists, numbers, names, hashtags and emojis as they are. " +
           "Keep verses in Sanskrit as they are and put their translation after them. " +

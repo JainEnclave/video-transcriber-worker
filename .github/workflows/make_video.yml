@@ -11,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# एक ही video के दो run एक साथ न चलें (Retry दो बार दबने पर दूसरा पहले के ख़त्म होने तक रुके)
+concurrency:
+  group: make-video-${{ inputs.job_id }}
+  cancel-in-progress: false
+
 jobs:
   make:
     runs-on: ubuntu-latest

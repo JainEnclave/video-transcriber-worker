@@ -726,6 +726,68 @@ def spoken_whole(text, voice, out_path, rate, idx=0, pitch="+0Hz"):
     return best[1]
 
 
+def _tts_clean(text):
+    """Stage directions in brackets, emoji and odd symbols out; words and normal punctuation stay."""
+    t = re.sub(r"[(（\[][^)）\]]*[)）\]]", " ", text)
+    t = re.sub(r"[^\w\s\u0600-\u06FF\u0900-\u0DFF.,!?;:'\"“”‘’।॥—–\-]", " ", t)  # Indic/Urdu matras stay
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _split_two(text):
+    """Two halves, cut at the comma (or space) nearest the middle."""
+    mid = len(text) // 2
+    cuts = [m.end() for m in re.finditer(r"[,،;:।]\s*", text)] or [m.start() for m in re.finditer(r"\s", text)]
+    if not cuts:
+        return None
+    c = min(cuts, key=lambda x: abs(x - mid))
+    a, b = text[:c].strip(), text[c:].strip()
+    return (a, b) if a and b else None
+
+
+def spoken_safe(text, voice, out_path, rate, idx=0, pitch="+0Hz", alt_voice=None):
+    """Like spoken_whole, but when Microsoft keeps refusing one sentence the whole video does not
+    fail: try it without symbols / bracket notes, then in two halves, then in the other voice.
+    Only if all of that fails is it an error (with the sentence in the log)."""
+    try:
+        return spoken_whole(text, voice, out_path, rate, idx, pitch)
+    except RuntimeError as e:
+        log(f"sentence {idx + 1} refused by the voice service: {text[:160]!r} ({str(e)[:120]})")
+        last = e
+    clean = _tts_clean(text)
+    if not re.search(r"\w", clean):  # only a stage note / symbols: nothing to say
+        log(f"sentence {idx + 1}: nothing to speak after cleaning, short silence instead")
+        run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-t", "0.3",
+             "-c:a", "libmp3lame", out_path])
+        return []
+    if clean != text.strip():
+        try:
+            log(f"sentence {idx + 1}: trying without symbols / bracket notes")
+            return spoken_whole(clean, voice, out_path, rate, idx, pitch)
+        except RuntimeError as e:
+            last = e
+    halves = _split_two(clean)
+    if halves:
+        try:
+            log(f"sentence {idx + 1}: trying in two halves")
+            pa, pb = out_path.with_name(out_path.stem + "_h1.mp3"), out_path.with_name(out_path.stem + "_h2.mp3")
+            wa = spoken_whole(halves[0], voice, pa, rate, idx, pitch)
+            wb = spoken_whole(halves[1], voice, pb, rate, idx, pitch)
+            da = media_duration(pa)
+            run(["ffmpeg", "-y", "-v", "error", "-i", pa, "-i", pb, "-filter_complex",
+                 "[0:a][1:a]concat=n=2:v=0:a=1", "-c:a", "libmp3lame", "-q:a", "2", out_path])
+            return list(wa) + [(s0 + da, e0 + da, w) for s0, e0, w in wb]
+        except RuntimeError as e:
+            last = e
+    if alt_voice and alt_voice != voice:
+        try:
+            log(f"sentence {idx + 1}: trying in the other voice ({alt_voice})")
+            return spoken_whole(clean, alt_voice, out_path, rate, idx, "+0Hz")
+        except RuntimeError as e:
+            last = e
+    raise RuntimeError(f"Could not make the AI voice for sentence {idx + 1} "
+                       f"(\"{text[:80]}\"): {last}")
+
+
 # ------------------------------------------------- sentence-exact timing --
 PHRASE_SPLIT = re.compile(r"(?<=[,،;:।॥۔!?\.])\s+")
 
@@ -1791,11 +1853,15 @@ def main():
             def speak(i):
                 t = sentences[i]
                 raw = work / f"a{i:04d}.{'mp3' if sample is None else 'wav'}"
+                male_v, female_v, _f = LANGS[lang_of(job)]
                 if sample is None and speakers:
                     v, pitch = speaker_voice(job, sent_speaker[i], speakers)
-                    words = spoken_whole(t, v, raw, speech_rate(job), i, pitch)
+                    words = spoken_safe(t, v, raw, speech_rate(job), i, pitch,
+                                        alt_voice=female_v if v == male_v else male_v)
                 elif sample is None:
-                    words = spoken_whole(t, voice_name(job), raw, speech_rate(job), i)
+                    v = voice_name(job)
+                    words = spoken_safe(t, v, raw, speech_rate(job), i,
+                                        alt_voice=female_v if v == male_v else male_v)
                 else:
                     words = tts_clone(t, sample, raw)
                 w = work / f"a{i:04d}_t.wav"

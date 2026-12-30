@@ -1,0 +1,12 @@
+name: test gemini ocr
+on: workflow_dispatch
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q requests pillow
+      - run: python tools/test_gemini_ocr.py
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

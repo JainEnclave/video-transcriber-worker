@@ -1057,6 +1057,34 @@ Deno.serve(async (req) => {
         return json({ item });
       }
 
+      // वक्ताओं के नाम बदलना (पुरुष 1 → शिव …): सिर्फ़ लाइन की शुरुआत वाला नाम, बातों के बीच के शब्द नहीं।
+      case "rename_speakers": {
+        const row = await ownedRow("transcripts", id, me, "id,title,transcript");
+        const map = new Map<string, string>();
+        for (const [from, to] of Object.entries((body.names ?? {}) as Record<string, unknown>)) {
+          const f = String(from).trim();
+          const t = String(to ?? "").replace(/[:：\r\n()（）]/g, " ").replace(/\s+/g, " ").trim().slice(0, 40);
+          if (f && t && f !== t) map.set(f, t);
+        }
+        if (!map.size) throw new HttpError(400, "No new name written");
+        const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const olds = [...map.keys()].sort((a, b) => b.length - a.length).map(esc).join("|");
+        const re = new RegExp(`^(\\s*)(${olds})(\\s*(?:[(（][^)）\\n]{0,60}[)）])?\\s*[:：])`);
+        let changed = 0;
+        const out = String(row.transcript ?? "")
+          .split("\n")
+          .map((ln) => ln.replace(re, (_m, sp: string, name: string, rest: string) => {
+            changed++;
+            return sp + (map.get(name) ?? name) + rest;
+          }))
+          .join("\n");
+        if (!changed) throw new HttpError(400, "These speakers were not found at the start of any line");
+        const { error } = await db.from("transcripts").update({ transcript: out }).eq("id", id);
+        if (error) throw error;
+        await logActivity(me, "transcript_rename_speakers", { id, names: Object.fromEntries(map), lines: changed });
+        return json({ transcript: out, lines: changed });
+      }
+
       case "delete": {
         const row = await ownedRow("transcripts", id, me, "id,title");
         const { error } = await db.from("transcripts").delete().eq("id", id);

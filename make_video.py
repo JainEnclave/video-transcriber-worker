@@ -1157,7 +1157,7 @@ def render_clip(kind, src, dur, W, H, dst):
 
 
 def make_music(total, work: Path, non_commercial: bool):
-    """Freesound CC0 (only for non-commercial videos) or a generated soft drone."""
+    """Freesound CC0 music (admin only: its API is free for own, non-commercial use) or a generated drone."""
     if non_commercial and FREESOUND_KEY:
         try:
             r = requests.get("https://freesound.org/apiv2/search/text/", params={
@@ -1811,7 +1811,9 @@ def main():
         progress("Joining the video", 58)
         # the music is looked up on the internet while the clips are being made
         music_pool = ThreadPoolExecutor(max_workers=1)
-        music_job = music_pool.submit(make_music, total, work, bool(job["non_commercial"]))
+        # Freesound's API is free only for own, non-commercial use: the admin's videos only
+        music_job = music_pool.submit(make_music, total, work,
+                                      bool(job["non_commercial"]) and not job.get("user_id"))
         clips = [work / f"c{i:04d}.mp4" for i in range(len(texts))]
         done = [0]
 

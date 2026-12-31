@@ -99,7 +99,12 @@ async function cronSocial(): Promise<Response> {
   const today = istToday();
   const [{ count: active }, { count: have }, { data: last }] = await Promise.all([
     db.from("social_accounts").select("id", { count: "exact", head: true }).eq("active", true),
-    db.from("social_drafts").select("id", { count: "exact", head: true }).eq("for_date", today).neq("status", "error"),
+    db
+      .from("social_drafts")
+      .select("id", { count: "exact", head: true })
+      .eq("for_date", today)
+      .lte("slot", 2) // the day's 2 posts; posts from a transcript (3, 4, ...) are extra
+      .neq("status", "error"),
     db.from("social_cron").select("last_at").eq("id", 1).maybeSingle(),
   ]);
   if ((have ?? 0) >= (active ?? 0) * 2) return json({ ok: true, skipped: "all posts are there" });
@@ -1453,6 +1458,52 @@ Deno.serve(async (req) => {
         return json({ ok: true });
       }
 
+      // posts from a transcript: one extra post of today for every chosen profile
+      case "social_from_transcript": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const tid = String(body.transcript_id ?? "");
+        const { data: tr } = await db.from("transcripts").select("id,status,transcript").eq("id", tid).maybeSingle();
+        if (!tr || tr.status !== "done" || !String(tr.transcript ?? "").trim())
+          return json({ error: "This transcript is not ready" }, 400);
+        const ids = Array.isArray(body.accounts) ? (body.accounts as unknown[]).map(String).slice(0, 10) : [];
+        const { data: accs } = await db.from("social_accounts").select("id").in("id", ids.length ? ids : ["-"]);
+        if (!accs?.length) return json({ error: "Choose at least one profile" }, 400);
+        const today = istToday();
+        const made: string[] = [];
+        for (const a of accs) {
+          const { data: last } = await db
+            .from("social_drafts")
+            .select("slot")
+            .eq("account_id", a.id)
+            .eq("for_date", today)
+            .order("slot", { ascending: false })
+            .limit(1);
+          const slot = Math.max(3, Number(last?.[0]?.slot ?? 0) + 1);
+          if (slot > 20) return json({ error: "Too many posts for today on one profile" }, 400);
+          const { data: row, error } = await db
+            .from("social_drafts")
+            .insert({
+              account_id: a.id,
+              for_date: today,
+              slot,
+              status: "writing",
+              source_transcript_id: tid,
+              source_own: body.own === true,
+            })
+            .select("id")
+            .single();
+          if (error) throw error;
+          made.push(row.id);
+        }
+        const err = await dispatch(`drafts:${made.join(",")}`, "social.yml");
+        if (err) {
+          await db.from("social_drafts").update({ status: "error", error: err }).in("id", made);
+          return json({ error: err }, 502);
+        }
+        await logActivity(me, "social_from_transcript", { transcript: tid, posts: made.length });
+        return json({ ok: true, count: made.length, date: today });
+      }
+
       case "social_update_draft": {
         if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
         const f: Record<string, unknown> = { updated_at: new Date().toISOString() };
@@ -2634,6 +2685,37 @@ Deno.serve(async (req) => {
           .createSignedUrl(d.file_path, 3600, { download: `${name}.${ext}` });
         if (e2) throw e2;
         return json({ url: s.signedUrl, needs_github_login: false });
+      }
+
+      // a Hindi transcript of a downloaded video / audio (from the stored file, or else from its link)
+      case "download_transcript": {
+        const d = await ownedRow("downloads", id, me, "id,status,kind,url,title,storage,file_path,platform");
+        if (d.status !== "done") return json({ error: "The download is not ready" }, 400);
+        if (d.kind !== "video" && d.kind !== "audio") return json({ error: "Only a video or audio can be written out" }, 400);
+        let src = "";
+        if (d.storage === "supabase" && d.file_path) src = `upload://downloads/${d.file_path}`;
+        else if (/^https?:\/\//.test(String(d.url ?? ""))) src = String(d.url);
+        if (!src) return json({ error: "This file is not available any more" }, 400);
+        const jobId = crypto.randomUUID();
+        await takeQuota(me, "transcript", jobId);
+        const { error } = await db.from("transcripts").insert({
+          id: jobId,
+          url: src,
+          platform: src.startsWith("upload://") ? "other" : (d.platform ?? "other"),
+          title: String(d.title ?? "").slice(0, 200) || "Downloaded video",
+          user_id: me.userId,
+        });
+        if (error) {
+          await giveBackQuota(jobId);
+          throw error;
+        }
+        await logActivity(me, "transcript_from_download", { id: jobId, download: d.id });
+        const err = await dispatch(jobId);
+        if (err) {
+          await db.from("transcripts").update({ status: "error", error: err }).eq("id", jobId);
+          return json({ error: err }, 502);
+        }
+        return json({ id: jobId });
       }
 
       case "delete_download": {

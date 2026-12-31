@@ -5,6 +5,7 @@ Runs from .github/workflows/social.yml:
   every day at about 9:00 (India)  -> today's missing posts of all active profiles
   JOB_ID "date:YYYY-MM-DD"         -> the missing posts of that day ("Write the day's posts")
   JOB_ID "draft:<id>"              -> this one post written again ("Write again")
+  JOB_ID "drafts:<id>,<id>"        -> posts from a video's transcript (one per chosen profile)
   JOB_ID "test_photos:<words>"     -> only shows which photos would be found
 """
 
@@ -554,7 +555,7 @@ def forms_for(acc, day, count, long_profile):
     return [forms[(d * 3 + seed + k * (len(forms) // 2 + 1)) % len(forms)] for k in range(count)]
 
 
-def write_posts(acc, day, count, trend_list, slots=None):
+def write_posts(acc, day, count, trend_list, slots=None, source=None):
     slots = list(slots or range(1, count + 1))
     ex = examples(acc["id"])
     ex_text = "\n\n".join(
@@ -591,6 +592,17 @@ def write_posts(acc, day, count, trend_list, slots=None):
         length_line = (f"\nLENGTH: each post must be {range_text(rule)}. The examples below are SHORTENED "
                        "with '...'; the real posts are that long, so write full, detailed posts."
                        if rule else "")
+    source_rule = ""
+    if source:
+        # a post from a video's transcript
+        how = ("This is the profile's OWN video: its words, examples and lines may be used, put into a good "
+               "written post." if source.get("own") else
+               "This is SOMEONE ELSE's video: take only its subject and its ideas; write everything in your own "
+               "words and your own examples. Do not copy its sentences, and do not name the video or its speaker.")
+        source_rule = (f"\n\nSUBJECT OF THIS POST: the video below (its transcript). {how}\n"
+                       f"--- transcript ---\n{source['text'][:12000]}\n--- end ---")
+    rule6 = ("The post is on the subject of the video above." if source else
+             f"The {count} posts must be on different subjects, and on subjects not written in the last 3 weeks.")
     trend_rule = ""
     if acc.get("use_trends") and trend_list:
         trend_rule = ("\nToday's trending searches in India: " + "; ".join(trend_list) +
@@ -608,7 +620,7 @@ new angle, your own words.
 
 Posts already written in the last 3 weeks (do not repeat these subjects or opening lines):
 {recent}
-{trend_rule}
+{trend_rule}{source_rule}
 
 FORM of each post (each one is written in its own form and in its own way of speaking; if a form does
 not suit this profile's subjects, take the nearest form that suits them):
@@ -624,7 +636,7 @@ Rules:
 4. No health or medical claims as facts (no cures, no "this makes you younger"), no hate against any group,
    no fake quotes of real people.
 5. If you quote a shloka or a scripture, quote it correctly or do not quote it.
-6. The {count} posts must be on different subjects, and on subjects not written in the last 3 weeks.
+6. {rule6}
 
 For each post also give "card_line": one striking line from the post (8 to 25 words, no hashtag) for a
 picture card, with 1 to 3 key words wrapped in *stars*.
@@ -688,7 +700,7 @@ def fail(acc_id, day, slot, msg):
 
 def run_day(day):
     accounts = sb("GET", "social_accounts", {"select": "*", "active": "eq.true", "order": "sort.asc"})
-    have = sb("GET", "social_drafts", {"select": "account_id,slot,status", "for_date": f"eq.{day}"})
+    have = sb("GET", "social_drafts", {"select": "id,account_id,slot,status", "for_date": f"eq.{day}"})
     done = {(d["account_id"], d["slot"]) for d in have if d["status"] not in ("writing", "error")}
     trend_list = trends() if any(a.get("use_trends") for a in accounts) else []
     made, problems = 0, []
@@ -722,6 +734,10 @@ def run_day(day):
         cleanup_photos()
     except Exception as e:  # noqa: BLE001
         log("photo cleanup", e)
+    # extra posts (from a transcript, Post 3, 4, ...) set to "write again" with the whole day
+    for d in have:
+        if d["slot"] not in SLOTS and d["status"] == "writing" and d.get("id"):
+            made += 1 if run_one(d["id"]) == 0 else 0
     log(f"done: {made} post(s), problems: {problems}")
     if made:
         notify(None, "आज की posts तैयार हैं", f"{made} नई posts approval के लिए तैयार हैं।", "/")
@@ -738,7 +754,14 @@ def run_one(draft_id):
     d = rows[0]
     acc = sb("GET", "social_accounts", {"select": "*", "id": f"eq.{d['account_id']}"})[0]
     try:
-        post = write_posts(acc, d["for_date"], 1, trends() if acc.get("use_trends") else [], [d["slot"]])[0]
+        source = None
+        if d.get("source_transcript_id"):  # a post from a video's transcript
+            tr = sb("GET", "transcripts", {"select": "transcript", "id": f"eq.{d['source_transcript_id']}"})
+            if not tr or not (tr[0].get("transcript") or "").strip():
+                raise RuntimeError("The transcript of this post is not there any more")
+            source = {"text": tr[0]["transcript"], "own": bool(d.get("source_own"))}
+        trend_list = trends() if acc.get("use_trends") and not source else []
+        post = write_posts(acc, d["for_date"], 1, trend_list, [d["slot"]], source)[0]
         save(d["account_id"], d["for_date"], d["slot"], post)
         return 0
     except Exception as e:  # noqa: BLE001
@@ -756,6 +779,13 @@ def main():
         return 0
     if JOB.startswith("draft:"):
         return run_one(JOB[6:])
+    if JOB.startswith("drafts:"):  # posts from a transcript, one per chosen profile, at the same time
+        ids = [x for x in JOB[7:].split(",") if x]
+        with ThreadPoolExecutor(max_workers=max(1, len(ids))) as ex:
+            res = list(ex.map(run_one, ids))
+        if any(r == 0 for r in res):
+            notify(None, "वीडियो से posts तैयार", f"{res.count(0)} post(s) approval के लिए तैयार हैं।", "/")
+        return 0 if all(r == 0 for r in res) else 1
     day = JOB[5:] if JOB.startswith("date:") else datetime.now(IST).date().isoformat()
     if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
         log("wrong date", day)

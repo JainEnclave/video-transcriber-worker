@@ -873,8 +873,8 @@ def main():
         text = clean(text)
         sb_update(status="done", transcript=text, error=None)
         log("DONE")
-        if is_upload(url):
-            storage_delete(url)  # the uploaded file is not needed any more
+        if is_upload(url) and _upload_parts(url)[0] == "recordings":
+            storage_delete(url)  # the uploaded file is not needed any more (a downloaded file stays)
         if job.get("watch_id"):
             # a new video of a watched channel: add a short summary and say what it is about
             gist = watch_summary(text)

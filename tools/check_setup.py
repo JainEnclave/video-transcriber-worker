@@ -59,3 +59,12 @@ r = get("videos", {"select": "created_at", "speaker_voices": "not.is.null", "ord
 print("video with speaker voices (edge 12-30 05:27):", (r.json()[0]["created_at"][:16] if r.ok and r.json() else "none"))
 r = get("social_drafts", {"select": "created_at", "source_transcript_id": "not.is.null", "order": "created_at.desc", "limit": "1"})
 print("post from a transcript:", (r.json()[0]["created_at"][:16] if r.ok and r.json() else "none"))
+
+print("\n=== private SQL files (only counts) ===")
+for name, pat in [("16b base data", "base:*"), ("19b शिव-महाकाल examples", "shiv:*"), ("21 अनहद numbers", "fb:anahad:2026-12-27:*")]:
+    r = get("social_stats", {"select": "id", "key": f"like.{pat}"})
+    print(f"{name}: {len(r.json()) if r.ok else 'HTTP ' + str(r.status_code)} rows")
+r = get("social_accounts", {"select": "id"})
+print("profiles:", len(r.json()) if r.ok else r.status_code)
+r = get("social_cron", {"select": "*", "limit": "1"})
+print("social_cron table readable:", r.ok)

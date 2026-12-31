@@ -1437,6 +1437,22 @@ Deno.serve(async (req) => {
         });
       }
 
+      // delete one post (and its stored photos); its numbers stay, without the link to it
+      case "social_delete_draft": {
+        if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
+        const id = String(body.id ?? "");
+        const { data: cur } = await db.from("social_drafts").select("id,status,photos").eq("id", id).maybeSingle();
+        if (!cur) return json({ error: "This post is not there any more" }, 404);
+        if (cur.status === "writing") return json({ error: "It is being written now: wait a minute" }, 409);
+        const paths = ((cur.photos ?? []) as { path: string }[])
+          .map((p) => p.path)
+          .filter((p) => p && !p.startsWith("ext:"));
+        if (paths.length) await db.storage.from("social").remove(paths);
+        const { error } = await db.from("social_drafts").delete().eq("id", id);
+        if (error) return json({ error: "Could not delete: " + error.message }, 500);
+        return json({ ok: true });
+      }
+
       case "social_update_draft": {
         if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
         const f: Record<string, unknown> = { updated_at: new Date().toISOString() };

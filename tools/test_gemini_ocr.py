@@ -1,5 +1,5 @@
 """Check reading text from a picture with Gemini, the same way the app's "Photo / PDF" does."""
-import base64, io, json, os, time
+import base64, io, os, time
 import requests
 from PIL import Image, ImageDraw, ImageFont
 

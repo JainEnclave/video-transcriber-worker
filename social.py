@@ -777,6 +777,8 @@ def main():
         for ph in pick_photos(JOB[12:], test=True):
             log(ph["source"], ph["ref"], ph["credit"], ph.get("get") or ph.get("link"))
         return 0
+    import heartbeat
+    heartbeat.start("social_drafts", {"status": "eq.writing"})
     if JOB.startswith("draft:"):
         return run_one(JOB[6:])
     if JOB.startswith("drafts:"):  # posts from a transcript, one per chosen profile, at the same time

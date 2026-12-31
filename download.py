@@ -385,6 +385,8 @@ def friendly(msg, platform):
 
 
 def main():
+    import heartbeat
+    heartbeat.start("downloads", {"id": f"eq.{DOWNLOAD_ID}", "status": "in.(pending,processing)"})
     job = get_job()
     url, platform, kind = job["url"], job.get("platform") or "other", job["kind"]
     is_user = bool(job.get("user_id"))

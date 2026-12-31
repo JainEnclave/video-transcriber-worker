@@ -831,6 +831,9 @@ def srt_main():
 
 # -------------------------------------------------------------------- main --
 def main():
+    import heartbeat
+    heartbeat.start("transcripts", {"id": f"eq.{JOB_ID}", "srt_status": "in.(pending,processing)"} if SRT_MODE
+                    else {"id": f"eq.{JOB_ID}", "status": "in.(pending,processing)"})
     if SRT_MODE:
         return srt_main()
     job = sb_get_job()

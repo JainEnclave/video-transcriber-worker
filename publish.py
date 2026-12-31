@@ -172,6 +172,8 @@ def main():
             return
         raise
     log(f"{len(posts)} post(s) due")
+    import heartbeat
+    heartbeat.start("posts", {"status": "eq.posting"})
     for p in posts:
         if p["status"] not in ("pending", "error") or (ONLY and p["scheduled_at"] > now):
             continue

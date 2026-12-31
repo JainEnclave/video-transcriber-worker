@@ -1760,6 +1760,8 @@ def remake(job):
 
 
 def main():
+    import heartbeat
+    heartbeat.start("videos", {"id": f"eq.{VIDEO_ID}", "status": "in.(pending,processing)"})
     job = sb_get("videos", VIDEO_ID)
     if job.get("remake"):
         _owner["user_id"] = job.get("user_id")

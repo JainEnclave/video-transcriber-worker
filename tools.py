@@ -227,11 +227,19 @@ def edit(job, work: Path, progress, is_user):
 
     progress("Joining", 65)
     joined = work / "joined.mp4"
-    M.concat_files(pieces, joined, copy=True, list_name="pieces.txt")
+    if t.get("transitions", False) and len(pieces) > 1:
+        _join_soft(pieces, joined)  # fade / slide between the clips, the sound crossfades too
+    else:
+        M.concat_files(pieces, joined, copy=True, list_name="pieces.txt")
     total = M.media_duration(joined)
 
     speed = float(t.get("speed") or 1)
     music = t.get("music")
+    # music: an uploaded file (music), or made here / Freesound (music_mode), or none
+    mode = t.get("music_mode") or ("own" if music else "none")
+    if mode in ("app", "freesound") and not music:
+        made = M.make_music(total / speed, work, mode == "freesound" and not job.get("user_id"))
+        music = str(made) if made else None
     if abs(speed - 1) < 0.01 and not music:
         return joined, {"title": title}
 
@@ -243,7 +251,7 @@ def edit(job, work: Path, progress, is_user):
     inputs = ["-i", joined]
     fc = [vchain, achain]
     if music:
-        mfile = _get_upload(music, work, "music")
+        mfile = Path(music) if Path(music).is_absolute() else _get_upload(music, work, "music")
         inputs += ["-stream_loop", "-1", "-i", mfile]
         fade = max(0.0, final - 2.5)
         level = t.get("music_level") or "low"
@@ -297,6 +305,29 @@ def _kenburns(frames, per, W, H, work: Path, lengths=None):
                "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", out], timeout=1200)
         clips.append(out)
     return clips
+
+
+def _join_soft(pieces, dst: Path):
+    """clips joined with soft changes (crossfade, slide ...) and crossfaded sound; the result is a bit
+    shorter than all clips together (each change overlaps the two clips)"""
+    import random
+
+    durs = [M.media_duration(p) for p in pieces]
+    inputs, fc = [], []
+    for k, p in enumerate(pieces):
+        inputs += ["-i", p]
+        fc.append(f"[{k}:v]settb=AVTB,setpts=PTS-STARTPTS,fps={FPS},format=yuv420p[v{k}]")
+        fc.append(f"[{k}:a]asetpts=PTS-STARTPTS,aresample=44100[a{k}]")
+    lv, la, t = "v0", "a0", 0.0
+    for k in range(1, len(pieces)):
+        x = round(max(0.1, min(0.5, 0.3 * durs[k - 1], 0.3 * durs[k])), 3)
+        t += durs[k - 1] - x
+        fc.append(f"[{lv}][v{k}]xfade=transition={random.choice(M.TRANSITIONS)}:duration={x}:offset={t:.3f}[xv{k}]")
+        fc.append(f"[{la}][a{k}]acrossfade=d={x}[xa{k}]")
+        lv, la = f"xv{k}", f"xa{k}"
+    M.run(["ffmpeg", "-y", "-v", "error", *inputs, "-filter_complex", ";".join(fc), "-map", f"[{lv}]",
+           "-map", f"[{la}]", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "160k", dst], timeout=5400)
 
 
 def photo_reel(job, work: Path, progress, is_user):

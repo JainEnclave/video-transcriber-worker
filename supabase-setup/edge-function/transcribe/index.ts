@@ -2540,7 +2540,7 @@ Deno.serve(async (req) => {
           tool = { type, path: t.path, bg };
           title = `(No background) ${String(t.name ?? "Photo").slice(0, 80)}`;
         } else if (type === "edit") {
-          const parts = Array.isArray(t.parts) ? (t.parts as Record<string, unknown>[]).slice(0, 5) : [];
+          const parts = Array.isArray(t.parts) ? (t.parts as Record<string, unknown>[]).slice(0, 15) : [];
           if (!parts.length) return json({ error: "Add at least one video" }, 400);
           const clean: Record<string, unknown>[] = [];
           for (const p of parts) {
@@ -2573,8 +2573,17 @@ Deno.serve(async (req) => {
             parts: clean,
             speed,
             music: t.music || null,
+            // without an own music file: "app" (made here), "freesound" (admin only) or none
+            music_mode: t.music
+              ? "own"
+              : t.music_mode === "freesound" && me.isAdmin
+                ? "freesound"
+                : ["app", "freesound"].includes(String(t.music_mode))
+                  ? "app"
+                  : "none",
             music_level: ["low", "same", "only"].includes(String(t.music_level)) ? String(t.music_level) : "low",
             vertical: t.vertical === true,
+            transitions: t.transitions === true,
           };
           title = `(Edited) ${title || "Video"}`;
         } else if (type === "greet") {

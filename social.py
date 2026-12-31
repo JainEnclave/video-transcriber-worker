@@ -633,6 +633,10 @@ that fit THIS post's own subject: (1) the main thing the post is about, (2) a re
 India where it fits, (3) a symbol or a mood of the post. Only things a camera can photograph. Make them
 specific to the post (not general words like "spiritual" or "meditation" unless the post is about that),
 and different from the searches of the other posts.
+The KIND of picture also follows the post: a story of gods, rishis or old times -> add "painting" or
+"art" to one search (old Indian paintings); a lesson about life or the mind -> real photos; the mood of
+the post decides the light: serious, deep or sad -> words like "dark", "lamp", "night", "mist";
+hopeful or joyful -> "sunrise", "bright", "flowers". Do not use one fixed style for every post.
 
 Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "...", "photo_queries": ["...", "...", "..."]}}]}}"""
     data = gemini_json(prompt)

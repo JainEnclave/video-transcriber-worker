@@ -2613,12 +2613,17 @@ Deno.serve(async (req) => {
           if (photos.length < 2 || !photos.every(mine)) return json({ error: "Upload 2 to 10 photos first" }, 400);
           const lines = String(t.lines ?? "").trim().slice(0, 300);
           const voice = ["none", "ai_male", "ai_female"].includes(String(t.voice)) ? String(t.voice) : "none";
+          // music: "app" (made here), "freesound" (admin only), "own" (an uploaded file), "none"
+          let music = t.music === false ? "none" : ["app", "freesound", "own", "none"].includes(String(t.music)) ? String(t.music) : "app";
+          if (music === "freesound" && !me.isAdmin) music = "app";
+          if (music === "own" && !mine(t.music_file)) return json({ error: "Upload the music first" }, 400);
           tool = {
             type,
             photos,
             lines,
             voice,
-            music: t.music !== false,
+            music,
+            music_file: music === "own" ? t.music_file : null,
             seconds: Math.min(6, Math.max(2, Number(t.seconds) || 3)),
             add_logo: t.add_logo !== false,
             logo_pos: LOGO_POSITIONS.includes(String(t.logo_pos)) ? String(t.logo_pos) : "top_right",

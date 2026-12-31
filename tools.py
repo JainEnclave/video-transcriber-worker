@@ -280,16 +280,20 @@ def _compose(src: Path, W, H, dst: Path):
     return dst
 
 
-def _kenburns(frames, per, W, H, work: Path):
-    """each picture slowly zooms in / out for `per` seconds, with a short fade"""
+def _kenburns(frames, per, W, H, work: Path, lengths=None):
+    """each picture slowly zooms in / out for `per` seconds, with a short fade. With `lengths` (seconds of
+    each clip, a little longer for the soft change into the next picture) there is no fade: the pictures
+    are then joined with M.join_clips (crossfade, slide ...)."""
     clips = []
-    n = int(per * FPS)
     for i, img in enumerate(frames):
+        sec = lengths[i] if lengths else per
+        n = max(2, int(round(sec * FPS)))
         z = f"min(1+0.10*on/{n},1.10)" if i % 2 == 0 else f"max(1.10-0.10*on/{n},1)"
+        fade = "" if lengths else f",fade=t=in:d=0.25,fade=t=out:st={max(0, per - 0.25):.2f}:d=0.25"
         out = work / f"pc{i}.mp4"
         M.run(["ffmpeg", "-y", "-v", "error", "-loop", "1", "-i", img, "-vf",
                f"scale={W * 2}:{H * 2},zoompan=z='{z}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={n}:"
-               f"s={W}x{H}:fps={FPS},fade=t=in:d=0.25,fade=t=out:st={max(0, per - 0.25):.2f}:d=0.25,format=yuv420p",
+               f"s={W}x{H}:fps={FPS}{fade},format=yuv420p",
                "-frames:v", str(n), "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", out], timeout=1200)
         clips.append(out)
     return clips
@@ -318,9 +322,11 @@ def photo_reel(job, work: Path, progress, is_user):
     for i, p in enumerate(photos):
         progress(f"Photo {i + 1} of {len(photos)}", 15 + int(45 * i / len(photos)))
         frames.append(_compose(_get_upload(p, work, f"ph{i}"), W, H, work / f"frame{i}.jpg"))
-    clips = _kenburns(frames, per, W, H, work)
+    # soft changes between the photos (crossfade, slide ...), as in the Video Maker
+    durs = [per] * len(frames)
+    clips = _kenburns(frames, per, W, H, work, [per + M.overlap(durs, i) for i in range(len(frames))])
     silent = work / "silent.mp4"
-    M.concat_files(clips, silent, copy=True, list_name="photos.txt")
+    M.join_clips(clips, durs, silent)
 
     # the lines as big captions, one after another; brand name and number at the end
     caps = []
@@ -339,7 +345,18 @@ def photo_reel(job, work: Path, progress, is_user):
         narration = work / "quiet.wav"
         M.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", f"{total:.2f}", "-i",
                "anullsrc=r=44100:cl=stereo", narration])
-    music = M.make_music(total, work, False) if t.get("music", True) else None
+    # music: "app" (made here), "freesound" (admin), "own" (an uploaded file), "none"; old jobs: true/false
+    mode = t.get("music", True)
+    mode = "app" if mode is True else "none" if mode is False else str(mode)
+    music = None
+    if mode == "own" and t.get("music_file"):
+        src = _get_upload(t["music_file"], work, "own_music")
+        music = work / "own_music.wav"
+        M.run(["ffmpeg", "-y", "-v", "error", "-stream_loop", "-1", "-i", src, "-t", f"{total:.2f}",
+               "-af", f"afade=t=in:d=0.5,afade=t=out:st={max(0.0, total - 2):.2f}:d=2", "-ar", "44100",
+               "-ac", "2", music], timeout=600)
+    elif mode in ("app", "freesound"):
+        music = M.make_music(total, work, mode == "freesound" and not job.get("user_id"))
     if music is None:
         music = work / "nomusic.wav"
         M.run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-t", f"{total:.2f}", "-i",

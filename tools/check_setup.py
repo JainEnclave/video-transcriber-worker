@@ -68,3 +68,25 @@ r = get("social_accounts", {"select": "id"})
 print("profiles:", len(r.json()) if r.ok else r.status_code)
 r = get("social_cron", {"select": "*", "limit": "1"})
 print("social_cron table readable:", r.ok)
+
+print("\n=== published app (Lovable) ===")
+try:
+    import re as _re
+    base = "https://mediora-studio.lovable.app"
+    html = requests.get(base + "/", timeout=30).text
+    seen, todo, text = set(), _re.findall(r'(/assets/[\w.-]+\.js)', html), ""
+    while todo and len(seen) < 120:
+        p = todo.pop()
+        if p in seen:
+            continue
+        seen.add(p)
+        js = requests.get(base + p, timeout=30).text
+        text += js
+        todo += [("/assets/" + m) for m in _re.findall(r'["/]([\w-]+-[\w-]{6,}\.js)', js) if "/assets/" + m not in seen]
+    for label, s in [("Product reel music (12-31)", "My music file"), ("Editor: soft change (12-31 latest)", "Soft change between the videos"),
+                     ("faster start (12-31 latest)", "Opening…"), ("Make a post (12-31)", "This is my own video"),
+                     ("Translator (12-30)", "Word to word")]:
+        print(f"{label}: {'YES' if s in text else 'no'}")
+    print("files read:", len(seen))
+except Exception as e:  # noqa: BLE001
+    print("could not read the app:", type(e).__name__)

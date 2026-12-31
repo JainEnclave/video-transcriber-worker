@@ -14,6 +14,7 @@ import re
 import sys
 import io
 import time
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -250,57 +251,82 @@ def _strip_html(t):
     return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", t or "")).strip()
 
 
-def _pexels(q, n):
+# Photos: every site is asked with a random page, more results than needed are taken, and photos used
+# in the last USED_DAYS days (on any profile) or already given to another post today are left out.
+USED_DAYS = 90
+PER_QUERY = 12
+_used_lock = threading.Lock()
+_used_refs = None  # refs of photos given to posts (loaded once per run)
+
+
+def used_refs():
+    global _used_refs
+    with _used_lock:
+        if _used_refs is None:
+            since = (datetime.now(IST).date() - timedelta(days=USED_DAYS)).isoformat()
+            refs = set()
+            try:
+                for row in sb("GET", "social_drafts", {"select": "photos", "for_date": f"gte.{since}"}):
+                    for ph in row.get("photos") or []:
+                        refs.add(ph.get("ref") or ph.get("page") or "")
+            except Exception as e:  # noqa: BLE001 - without the list, photos can only repeat more
+                log("used photos", e)
+            refs.discard("")
+            _used_refs = refs
+        return _used_refs
+
+
+def _pexels(q, n, page=1):
     r = requests.get("https://api.pexels.com/v1/search", timeout=20, headers={"Authorization": PEXELS_KEY},
-                     params={"query": q, "per_page": n, "orientation": "square"})
+                     params={"query": q, "per_page": n, "page": page})
     if not r.ok:
         log("Pexels", r.status_code, r.text[:120])
         return []
-    return [{"source": "pexels", "get": p["src"].get("large2x") or p["src"]["large"],
+    return [{"source": "pexels", "ref": f"pexels:{p['id']}", "get": p["src"].get("large2x") or p["src"]["large"],
              "credit": f"Photo: {p.get('photographer') or ''} / Pexels", "page": p.get("url") or ""}
             for p in r.json().get("photos", [])[:n]]
 
 
-def _pixabay(q, n):
+def _pixabay(q, n, page=1):
     r = requests.get("https://pixabay.com/api/", timeout=20,
                      params={"key": PIXABAY_KEY, "q": q, "image_type": "photo", "safesearch": "true",
-                             "per_page": max(3, n)})
+                             "min_width": 1200, "per_page": max(3, n), "page": page})
     if not r.ok:
         log("Pixabay", r.status_code, r.text[:120])
         return []
-    return [{"source": "pixabay", "get": p.get("largeImageURL") or p["webformatURL"],
+    return [{"source": "pixabay", "ref": f"pixabay:{p['id']}", "get": p.get("largeImageURL") or p["webformatURL"],
              "credit": f"Photo: {p.get('user') or ''} / Pixabay", "page": p.get("pageURL") or ""}
             for p in r.json().get("hits", [])[:n]]
 
 
-def _unsplash(q, n):
+UNSPLASH_H = {"Authorization": f"Client-ID {UNSPLASH_KEY}", "Accept-Version": "v1"}
+
+
+def _unsplash(q, n, page=1):
     """Unsplash wants its photos shown from its own links (not copied), the photographer named,
-    and its 'download' link called when a photo is used"""
-    h = {"Authorization": f"Client-ID {UNSPLASH_KEY}", "Accept-Version": "v1"}
-    r = requests.get("https://api.unsplash.com/search/photos", timeout=20, headers=h,
-                     params={"query": q, "per_page": n, "content_filter": "high"})
+    and its 'download' link called when a photo is used (done in pick_photos, only for the ones kept)"""
+    r = requests.get("https://api.unsplash.com/search/photos", timeout=20, headers=UNSPLASH_H,
+                     params={"query": q, "per_page": n, "page": page, "content_filter": "high"})
     if not r.ok:
         log("Unsplash", r.status_code, r.text[:120])
         return []
     out = []
     for p in r.json().get("results", [])[:n]:
-        try:
-            requests.get(p["links"]["download_location"], headers=h, timeout=15)
-        except (requests.RequestException, KeyError):
-            pass
         u = p.get("user") or {}
-        out.append({"source": "unsplash", "link": p["urls"]["regular"],
+        out.append({"source": "unsplash", "ref": f"unsplash:{p['id']}", "link": p["urls"]["regular"],
+                    "download": (p.get("links") or {}).get("download_location"),
                     "credit": f"Photo: {u.get('name') or ''} / Unsplash",
                     "page": (p.get("links") or {}).get("html") or ""})
     return out
 
 
-def _wikimedia(q, n, again=True):
+def _wikimedia(q, n, page=1, again=True):
     """Wikimedia Commons: no key needed; many photos ask for the author's name and the licence"""
     r = requests.get("https://commons.wikimedia.org/w/api.php", timeout=25,
                      headers={"User-Agent": "MedioraPosts/1.0 (own Facebook posts; github.com/JainEnclave)"},
                      params={"action": "query", "format": "json", "generator": "search",
-                             "gsrsearch": f"{q} filetype:bitmap", "gsrnamespace": 6, "gsrlimit": n * 3,
+                             "gsrsearch": f"{q} filetype:bitmap", "gsrnamespace": 6, "gsrlimit": n * 2,
+                             "gsroffset": (page - 1) * n * 2,
                              "prop": "imageinfo", "iiprop": "url|size|mime|extmetadata", "iiurlwidth": 1080})
     if not r.ok:
         log("Wikimedia", r.status_code, r.text[:120])
@@ -310,17 +336,20 @@ def _wikimedia(q, n, again=True):
     if not pages:
         if again and "too-busy" in str(data.get("error", {}).get("code", "")):
             time.sleep(5)  # Wikimedia's search is sometimes busy for a moment: ask once more
-            return _wikimedia(q, n, again=False)
+            return _wikimedia(q, n, page, again=False)
+        if page > 1:  # fewer results than that page: take the first page
+            return _wikimedia(q, n, 1, again)
         log("Wikimedia: nothing found", str(data)[:200])
     out = []
     for pg in pages:
         ii = (pg.get("imageinfo") or [{}])[0]
-        if ii.get("mime") not in ("image/jpeg", "image/png") or min(ii.get("width", 0), ii.get("height", 0)) < 600:
+        if ii.get("mime") not in ("image/jpeg", "image/png") or min(ii.get("width", 0), ii.get("height", 0)) < 800:
             continue
         meta = ii.get("extmetadata") or {}
         artist = _strip_html((meta.get("Artist") or {}).get("value"))[:80]
         lic = _strip_html((meta.get("LicenseShortName") or {}).get("value"))[:40]
-        out.append({"source": "wikimedia", "get": ii.get("thumburl") or ii.get("url"),
+        out.append({"source": "wikimedia", "ref": f"wikimedia:{pg.get('pageid')}",
+                    "get": ii.get("thumburl") or ii.get("url"),
                     "credit": f"Photo: {artist or 'Wikimedia Commons'} / Wikimedia Commons" + (f", {lic}" if lic else ""),
                     "page": ii.get("descriptionurl") or ""})
         if len(out) == n:
@@ -328,19 +357,66 @@ def _wikimedia(q, n, again=True):
     return out
 
 
-def find_photos(query):
-    """about PHOTOS_TOTAL photos, shared between the sites that are set up"""
-    q = (query or "").strip()[:80] or "spiritual"
+def _queries(query):
+    """the post's photo searches: "a | b | c" (old posts: one search)"""
+    qs = [q.strip()[:60] for q in re.split(r"\s*\|\s*", query or "") if q.strip()]
+    return qs[:3] or ["indian spiritual"]
+
+
+def find_photos(query, avoid=None):
+    """up to PHOTOS_TOTAL photos for the post's searches, none used before, mixed between the sites
+    and the searches"""
+    import random
+
+    qs = _queries(query)
     sites = [f for f, ok in ((_unsplash, UNSPLASH_KEY), (_pixabay, PIXABAY_KEY), (_pexels, PEXELS_KEY),
                              (_wikimedia, True)) if ok]
-    each = max(2, -(-PHOTOS_TOTAL // len(sites)))
-    out = []
+    lists = []
     for f in sites:
-        try:
-            out += f(q, each)
-        except (requests.RequestException, ValueError, KeyError) as e:
-            log(f.__name__, e)
+        # Unsplash allows 50 searches an hour: only the first search there; the others everywhere
+        for q in (qs[:1] if f is _unsplash else qs):
+            try:
+                found = f(q, PER_QUERY, random.randint(1, 3))
+                if not found:
+                    found = f(q, PER_QUERY, 1)
+            except (requests.RequestException, ValueError, KeyError) as e:
+                log(f.__name__, e)
+                found = []
+            random.shuffle(found)
+            lists.append(found)
+    skip = set(avoid or ())
+    out = []
+    while len(out) < PHOTOS_TOTAL and any(lists):
+        for lst in lists:  # one from each site/search in turn
+            while lst:
+                ph = lst.pop(0)
+                if ph["ref"] in skip or ph["page"] in skip:
+                    continue
+                skip.add(ph["ref"])
+                out.append(ph)
+                break
+            if len(out) >= PHOTOS_TOTAL:
+                break
     return out
+
+
+def pick_photos(query, test=False):
+    """find_photos, leaving out the photos used before; the picked ones are marked used at once,
+    so two posts written at the same time do not get the same photo"""
+    used = used_refs()
+    with _used_lock:
+        avoid = set(used)
+    photos = find_photos(query, avoid)
+    with _used_lock:
+        for ph in photos:
+            used.add(ph["ref"])
+    for ph in photos:  # Unsplash: its download link is called for a photo given to a post
+        if ph.get("download") and not test:
+            try:
+                requests.get(ph["download"], headers=UNSPLASH_H, timeout=15)
+            except requests.RequestException:
+                pass
+    return photos
 
 
 def save_photos(day, acc_id, slot, query, old):
@@ -351,8 +427,8 @@ def save_photos(day, acc_id, slot, query, old):
     remove_photos([p["path"] for p in old or [] if p.get("path") and not p["path"].startswith("ext:")])
     saved = []
     stamp = int(time.time())
-    for i, ph in enumerate(find_photos(query)):
-        item = {"source": ph["source"], "credit": ph["credit"], "page": ph["page"]}
+    for i, ph in enumerate(pick_photos(query)):
+        item = {"source": ph["source"], "credit": ph["credit"], "page": ph["page"], "ref": ph["ref"]}
         if ph.get("link"):
             saved.append({**item, "path": f"ext:{ph['source']}:{stamp}-{i}", "link": ph["link"]})
             continue
@@ -552,10 +628,13 @@ Rules:
 
 For each post also give "card_line": one striking line from the post (8 to 25 words, no hashtag) for a
 picture card, with 1 to 3 key words wrapped in *stars*.
-And "photo_query": 2 to 4 ENGLISH words to search a stock-photo site for a photo that fits the post
-(things that can be photographed: e.g. "shiva statue", "temple oil lamp", "meditation sunrise", "galaxy").
+And "photo_queries": 3 different ENGLISH searches (2 to 4 words each) for stock-photo sites, for photos
+that fit THIS post's own subject: (1) the main thing the post is about, (2) a real place or scene, in
+India where it fits, (3) a symbol or a mood of the post. Only things a camera can photograph. Make them
+specific to the post (not general words like "spiritual" or "meditation" unless the post is about that),
+and different from the searches of the other posts.
 
-Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "...", "photo_query": "..."}}]}}"""
+Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "...", "photo_queries": ["...", "...", "..."]}}]}}"""
     data = gemini_json(prompt)
     posts = data.get("posts") if isinstance(data, dict) else data
     out = []
@@ -563,10 +642,14 @@ Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "...", "photo_q
         body = (p.get("body") or "").strip() if isinstance(p, dict) else ""
         if len(body) < 15:
             continue
+        pq = p.get("photo_queries") or [p.get("photo_query") or ""]
+        if isinstance(pq, str):
+            pq = [pq]
         post = {
             "body": place_hashtag(body, acc.get("hashtag"), acc.get("hashtag_pos")),
             "card_line": (p.get("card_line") or "").replace("#", "").strip()[:400],
-            "photo_query": (p.get("photo_query") or "").strip()[:80],
+            # the 3 searches, kept as "a | b | c"
+            "photo_query": " | ".join(str(q).strip()[:60] for q in pq[:3] if str(q).strip())[:200],
         }
         out.append(post)
     if not out:
@@ -664,8 +747,8 @@ def run_one(draft_id):
 def main():
     if JOB.startswith("test_photos:"):
         # only shows which photos would be found (nothing is saved)
-        for ph in find_photos(JOB[12:]):
-            log(ph["source"], ph["credit"], ph.get("get") or ph.get("link"))
+        for ph in pick_photos(JOB[12:], test=True):
+            log(ph["source"], ph["ref"], ph["credit"], ph.get("get") or ph.get("link"))
         return 0
     if JOB.startswith("draft:"):
         return run_one(JOB[6:])

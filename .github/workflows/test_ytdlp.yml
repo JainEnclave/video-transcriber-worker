@@ -1,0 +1,22 @@
+name: test yt-dlp on a link
+
+# Run by hand: why a link fails (the link itself is hidden in the log).
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        required: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install --quiet --upgrade -r requirements.txt
+      - env:
+          URL: ${{ inputs.url }}
+        run: |
+          echo "::add-mask::$URL"
+          yt-dlp --version
+          yt-dlp -v --simulate --no-playlist "$URL" 2>&1 | grep -v "^\[debug\] \(Command-line\|Encodings\|Python\|exe versions\|Optional\|Proxy\|Request Handlers\|Plugin\|Loaded\)" | sed "s#$URL#<link>#g" | tail -25 || true

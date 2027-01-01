@@ -221,6 +221,9 @@ def friendly_error(msg: str, platform: str) -> str:
         return "Instagram did not give the video (login/cookies needed). Renew the IG_COOKIES secret."
     if "sign in to confirm" in m or "not a bot" in m:
         return "YouTube blocked the server (cookies needed). Renew the YT_COOKIES secret."
+    if platform == "facebook" and ("no video found" in m or "logged-in" in m or "cookies" in m):
+        return ("Facebook shows this video only to people who are logged in (it may be for friends or a "
+                "group only, age-limited, or removed), so it cannot be taken without a login.")
     if "private" in m or "unavailable" in m or "not available" in m:
         return "The video is private or has been removed."
     if "429" in m or "resource_exhausted" in m or "quota" in m:

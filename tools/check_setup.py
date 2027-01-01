@@ -103,3 +103,6 @@ print(f"today ({today}) IST: {len(now_)} posts ({cnt(now_, True)} posted)")
 print(f"older days: {len(old)} posts ({cnt(old, True)} posted, {cnt(old, False)} not posted), days: {len({x['for_date'] for x in old})}")
 print("writing now:", sum(1 for x in rows if x["status"] == "writing"))
 print("SQL 26 run:", get("social_memory", {"select": "id", "limit": "0"}).status_code == 200)
+for t in ("social_memory", "social_photo_trash"):
+    r = requests.get(f"{URL}/rest/v1/{t}", params={"select": "*", "limit": "0"}, headers={**H, "Prefer": "count=exact"}, timeout=30)
+    print(t, "rows:", r.headers.get("content-range", "?").split("/")[-1] if r.ok else f"HTTP {r.status_code}")

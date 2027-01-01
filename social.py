@@ -305,26 +305,28 @@ def _pixabay(q, n, page=1, kind="photo"):
     hits = r.json().get("hits", [])
     if kind == "illustration":  # Pixabay's search is loose ("kali" also finds witches, angels): keep only
         tags = lambda h: {t.strip() for t in (h.get("tags") or "").lower().split(",")}  # noqa: E731
-        hits = [h for h in hits if ART_TAGS & tags(h) and not ART_BLOCK & tags(h)]
+        cosmic = bool(COSMIC_TAGS & set(q.lower().split()))
+        hits = [h for h in hits if not ART_BLOCK & tags(h)
+                and (ART_TAGS & tags(h) or (cosmic and COSMIC_TAGS & tags(h)))]
     return [{"source": "pixabay", "ref": f"pixabay:{p['id']}", "get": p.get("largeImageURL") or p["webformatURL"],
              "credit": f"{word}: {p.get('user') or ''} / Pixabay", "page": p.get("pageURL") or ""}
             for p in hits[:n]]
 
 
-# art is kept only with one of these tags (Indian spiritual pictures)
+# art is kept only with one of these tags (Indian spiritual pictures) ...
 ART_TAGS = {
     "shiva", "lord shiva", "mahadev", "shankar", "bholenath", "shivling", "lingam", "hindu", "hinduism", "india",
-    "indian", "kali", "durga", "parvati", "shakti", "hanuman", "krishna", "rama",
-    "ganesha", "ganesh", "vishnu", "lakshmi", "saraswati", "bhairav", "trishul", "trident", "om", "aum",
-    "mantra", "yantra", "mandala", "chakra", "chakras", "kundalini", "meditation", "meditate", "yoga", "yogi",
-    "sadhu", "rishi", "monk", "buddha", "buddhism", "spiritual", "spirituality", "enlightenment", "temple",
-    "cosmic", "cosmos", "universe", "galaxy", "third eye", "aura", "energy", "divine", "sacred", "mystic",
-    "diya", "lamp", "tantra", "zen", "lotus", "prayer", "worship",
+    "indian", "kali", "durga", "parvati", "shakti", "hanuman", "krishna", "rama", "ganesha", "ganesh", "vishnu",
+    "lakshmi", "saraswati", "bhairav", "trishul", "om", "aum", "mantra", "yantra", "mandala", "chakra",
+    "chakras", "kundalini", "meditation", "meditate", "yoga", "yogi", "sadhu", "rishi", "buddha", "buddhism",
+    "temple", "diya", "tantra", "lotus", "third eye",
 }
+# ... or, when the search itself is about the cosmos, with one of these
+COSMIC_TAGS = {"cosmic", "cosmos", "universe", "galaxy", "nebula", "space", "stars", "aura", "energy"}
 # and never with these (other religions' or fantasy pictures)
 ART_BLOCK = {"egyptian", "egypt", "greek", "roman", "norse", "viking", "angel", "witch", "christian",
              "jesus", "christ", "cross", "church", "bible", "demon", "devil", "vampire", "fairy", "elf",
-             "sexy", "erotic", "nude", "halloween", "skull"}
+             "sexy", "erotic", "nude", "halloween", "skull", "horns", "surreal"}
 
 
 def _pixabay_art(q, n, page=1):

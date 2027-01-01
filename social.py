@@ -304,7 +304,8 @@ def _pixabay(q, n, page=1, kind="photo"):
     word = "Image" if kind == "illustration" else "Photo"
     hits = r.json().get("hits", [])
     if kind == "illustration":  # Pixabay's search is loose ("kali" also finds witches, angels): keep only
-        hits = [h for h in hits if ART_TAGS & {t.strip() for t in (h.get("tags") or "").lower().split(",")}]
+        tags = lambda h: {t.strip() for t in (h.get("tags") or "").lower().split(",")}  # noqa: E731
+        hits = [h for h in hits if ART_TAGS & tags(h) and not ART_BLOCK & tags(h)]
     return [{"source": "pixabay", "ref": f"pixabay:{p['id']}", "get": p.get("largeImageURL") or p["webformatURL"],
              "credit": f"{word}: {p.get('user') or ''} / Pixabay", "page": p.get("pageURL") or ""}
             for p in hits[:n]]
@@ -313,13 +314,17 @@ def _pixabay(q, n, page=1, kind="photo"):
 # art is kept only with one of these tags (Indian spiritual pictures)
 ART_TAGS = {
     "shiva", "lord shiva", "mahadev", "shankar", "bholenath", "shivling", "lingam", "hindu", "hinduism", "india",
-    "indian", "god", "goddess", "deity", "kali", "durga", "parvati", "shakti", "hanuman", "krishna", "rama",
+    "indian", "kali", "durga", "parvati", "shakti", "hanuman", "krishna", "rama",
     "ganesha", "ganesh", "vishnu", "lakshmi", "saraswati", "bhairav", "trishul", "trident", "om", "aum",
     "mantra", "yantra", "mandala", "chakra", "chakras", "kundalini", "meditation", "meditate", "yoga", "yogi",
     "sadhu", "rishi", "monk", "buddha", "buddhism", "spiritual", "spirituality", "enlightenment", "temple",
     "cosmic", "cosmos", "universe", "galaxy", "third eye", "aura", "energy", "divine", "sacred", "mystic",
-    "diya", "lamp", "fire", "tantra", "zen", "lotus", "prayer", "worship", "mythology", "religion",
+    "diya", "lamp", "tantra", "zen", "lotus", "prayer", "worship",
 }
+# and never with these (other religions' or fantasy pictures)
+ART_BLOCK = {"egyptian", "egypt", "greek", "roman", "norse", "viking", "angel", "witch", "christian",
+             "jesus", "christ", "cross", "church", "bible", "demon", "devil", "vampire", "fairy", "elf",
+             "sexy", "erotic", "nude", "halloween", "skull"}
 
 
 def _pixabay_art(q, n, page=1):

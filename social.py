@@ -293,16 +293,56 @@ def _pexels(q, n, page=1):
             for p in r.json().get("photos", [])[:n]]
 
 
-def _pixabay(q, n, page=1):
+def _pixabay(q, n, page=1, kind="photo"):
+    """kind "photo", or "illustration" (digital art)"""
     r = requests.get("https://pixabay.com/api/", timeout=20,
-                     params={"key": PIXABAY_KEY, "q": q, "image_type": "photo", "safesearch": "true",
-                             "min_width": 1200, "per_page": max(3, n), "page": page})
+                     params={"key": PIXABAY_KEY, "q": q, "image_type": kind, "safesearch": "true",
+                             "min_width": 1000 if kind == "illustration" else 1200, "per_page": max(3, n), "page": page})
     if not r.ok:
         log("Pixabay", r.status_code, r.text[:120])
         return []
+    word = "Image" if kind == "illustration" else "Photo"
     return [{"source": "pixabay", "ref": f"pixabay:{p['id']}", "get": p.get("largeImageURL") or p["webformatURL"],
-             "credit": f"Photo: {p.get('user') or ''} / Pixabay", "page": p.get("pageURL") or ""}
+             "credit": f"{word}: {p.get('user') or ''} / Pixabay", "page": p.get("pageURL") or ""}
             for p in r.json().get("hits", [])[:n]]
+
+
+def _pixabay_art(q, n, page=1):
+    return _pixabay(q, n, page, "illustration")
+
+
+# the kind of picture each profile uses (seen on the profiles' own photos, 1 Jan 2027):
+#   art  - glowing spiritual digital art on dark backgrounds (Pixabay illustrations)
+#   mood - emotional / romantic real photos of people, tasteful
+#   (others) - photos that fit the post's subject
+PICTURE_STYLE = {"anahad": "art", "satya": "art", "samay": "art", "mrityunjay": "mood"}
+
+PHOTO_RULES = {
+    None: """And "photo_queries": 3 different ENGLISH searches (2 to 4 words each) for stock-photo sites, for photos
+that fit THIS post's own subject: (1) the main thing the post is about, (2) a real place or scene, in
+India where it fits, (3) a symbol or a mood of the post. Only things a camera can photograph. Make them
+specific to the post (not general words like "spiritual" or "meditation" unless the post is about that),
+and different from the searches of the other posts.
+The KIND of picture also follows the post: a story of gods, rishis or old times -> add "painting" or
+"art" to one search (old Indian paintings); a lesson about life or the mind -> real photos; the mood of
+the post decides the light: serious, deep or sad -> words like "dark", "lamp", "night", "mist";
+hopeful or joyful -> "sunrise", "bright", "flowers". Do not use one fixed style for every post.""",
+    "art": """And "photo_queries": 3 different ENGLISH searches (2 to 4 words each) for DIGITAL ART on an image site.
+This profile's pictures are striking spiritual digital art: glowing figures on dark or cosmic
+backgrounds - Shiva, Kali, Bhairav, Durga, Hanuman, rishis, meditation with light and chakras, galaxies,
+the third eye, yantras, sacred fire, Om. Searches: (1) the deity, figure or symbol at the heart of THIS
+post (e.g. "shiva cosmic", "kali goddess dark"), (2) a mystic or cosmic scene that carries the post's
+idea (e.g. "meditation galaxy light", "chakra energy"), (3) one symbol or the mood of the post. Put one
+word like "art", "cosmic", "glowing", "dark" or "divine" where it fits. Specific to this post and
+different from the searches of the other posts; no words a picture cannot show.""",
+    "mood": """And "photo_queries": 3 different ENGLISH searches (2 to 4 words each) for stock-photo sites. This
+profile's pictures are emotional real photos of people: (1) a portrait that shows the feeling of THIS
+post (e.g. "indian woman tears", "man thinking alone", "woman smiling window"), (2) if the post is about
+love, longing or a relationship, a couple ("couple romantic evening", "couple holding hands"); otherwise
+a scene of its mood ("rain window night", "moonlit night", "lonely road"), (3) a symbol of the post's
+subject. Tasteful pictures: no revealing clothes. Specific to this post and different from the other
+posts' searches.""",
+}
 
 
 UNSPLASH_H = {"Authorization": f"Client-ID {UNSPLASH_KEY}", "Accept-Version": "v1"}
@@ -369,14 +409,18 @@ def _queries(query):
     return qs[:3] or ["indian spiritual"]
 
 
-def find_photos(query, avoid=None):
+def find_photos(query, avoid=None, style=None):
     """up to PHOTOS_TOTAL photos for the post's searches, none used before, mixed between the sites
     and the searches"""
     import random
 
     qs = _queries(query)
-    sites = [f for f, ok in ((_unsplash, UNSPLASH_KEY), (_pixabay, PIXABAY_KEY), (_pexels, PEXELS_KEY),
-                             (_wikimedia, True)) if ok]
+    if style == "art" and PIXABAY_KEY:
+        # the other sites have almost no such art; Pixabay photos only fill up if art runs short
+        sites = [_pixabay_art, _pixabay]
+    else:
+        sites = [f for f, ok in ((_unsplash, UNSPLASH_KEY), (_pixabay, PIXABAY_KEY), (_pexels, PEXELS_KEY),
+                                 (_wikimedia, style != "mood")) if ok]
     lists = []
     for f in sites:
         # Unsplash allows 50 searches an hour: only the first search there; the others everywhere
@@ -392,6 +436,22 @@ def find_photos(query, avoid=None):
             lists.append(found)
     skip = set(avoid or ())
     out = []
+    if style == "art" and PIXABAY_KEY:  # art first, all of it, before any photo
+        n_art = len(qs)
+        art, photo = lists[:n_art], lists[n_art:]
+        for group in (art, photo):
+            while len(out) < PHOTOS_TOTAL and any(group):
+                for lst in group:
+                    while lst:
+                        ph = lst.pop(0)
+                        if ph["ref"] in skip or ph["page"] in skip:
+                            continue
+                        skip.add(ph["ref"])
+                        out.append(ph)
+                        break
+                    if len(out) >= PHOTOS_TOTAL:
+                        break
+        return out
     while len(out) < PHOTOS_TOTAL and any(lists):
         for lst in lists:  # one from each site/search in turn
             while lst:
@@ -406,13 +466,13 @@ def find_photos(query, avoid=None):
     return out
 
 
-def pick_photos(query, test=False):
+def pick_photos(query, test=False, style=None):
     """find_photos, leaving out the photos used before; the picked ones are marked used at once,
     so two posts written at the same time do not get the same photo"""
     used = used_refs()
     with _used_lock:
         avoid = set(used)
-    photos = find_photos(query, avoid)
+    photos = find_photos(query, avoid, style)
     with _used_lock:
         for ph in photos:
             used.add(ph["ref"])
@@ -433,7 +493,7 @@ def save_photos(day, acc_id, slot, query, old):
     remove_photos([p["path"] for p in old or [] if p.get("path") and not p["path"].startswith("ext:")])
     saved = []
     stamp = int(time.time())
-    for i, ph in enumerate(pick_photos(query)):
+    for i, ph in enumerate(pick_photos(query, style=PICTURE_STYLE.get(acc_id))):
         item = {"source": ph["source"], "credit": ph["credit"], "page": ph["page"], "ref": ph["ref"]}
         if ph.get("link"):
             saved.append({**item, "path": f"ext:{ph['source']}:{stamp}-{i}", "link": ph["link"]})
@@ -613,6 +673,7 @@ def write_posts(acc, day, count, trend_list, slots=None, source=None):
                "words and your own examples. Do not copy its sentences, and do not name the video or its speaker.")
         source_rule = (f"\n\nSUBJECT OF THIS POST: the video below (its transcript). {how}\n"
                        f"--- transcript ---\n{source['text'][:12000]}\n--- end ---")
+    photo_rule = PHOTO_RULES.get(PICTURE_STYLE.get(acc["id"]), PHOTO_RULES[None])
     rule6 = ("The post is on the subject of the video above." if source else
              f"The {count} posts must be on different subjects, and on subjects not written in the last 3 weeks.")
     trend_rule = ""
@@ -652,15 +713,7 @@ Rules:
 
 For each post also give "card_line": one striking line from the post (8 to 25 words, no hashtag) for a
 picture card, with 1 to 3 key words wrapped in *stars*.
-And "photo_queries": 3 different ENGLISH searches (2 to 4 words each) for stock-photo sites, for photos
-that fit THIS post's own subject: (1) the main thing the post is about, (2) a real place or scene, in
-India where it fits, (3) a symbol or a mood of the post. Only things a camera can photograph. Make them
-specific to the post (not general words like "spiritual" or "meditation" unless the post is about that),
-and different from the searches of the other posts.
-The KIND of picture also follows the post: a story of gods, rishis or old times -> add "painting" or
-"art" to one search (old Indian paintings); a lesson about life or the mind -> real photos; the mood of
-the post decides the light: serious, deep or sad -> words like "dark", "lamp", "night", "mist";
-hopeful or joyful -> "sunrise", "bright", "flowers". Do not use one fixed style for every post.
+{photo_rule}
 
 Answer ONLY with JSON: {{"posts": [{{"body": "...", "card_line": "...", "photo_queries": ["...", "...", "..."]}}]}}"""
     data = gemini_json(prompt)
@@ -791,7 +844,10 @@ def run_one(draft_id):
 def main():
     if JOB.startswith("test_photos:"):
         # only shows which photos would be found (nothing is saved)
-        for ph in pick_photos(JOB[12:], test=True):
+        q, style = JOB[12:], None
+        if q.startswith(("art:", "mood:")):  # test_photos:art:a | b | c
+            style, q = q.split(":", 1)
+        for ph in pick_photos(q, test=True, style=style):
             log(ph["source"], ph["ref"], ph["credit"], ph.get("get") or ph.get("link"))
         return 0
     import heartbeat

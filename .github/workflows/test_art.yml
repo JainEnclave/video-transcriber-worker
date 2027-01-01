@@ -1,0 +1,24 @@
+name: test art photos
+
+on:
+  workflow_dispatch:
+    inputs:
+      queries:
+        description: 'searches, "query|illustration" or "query|photo", separated by ;'
+        required: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install --quiet requests pillow
+      - env:
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          Q: ${{ inputs.queries }}
+        run: IFS=';' read -ra A <<< "$Q"; python tools/test_art.py "${A[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheets
+          path: sheet_*.jpg

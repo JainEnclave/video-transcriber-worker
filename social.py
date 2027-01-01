@@ -693,10 +693,20 @@ def write_posts(acc, day, count, trend_list, slots=None, source=None):
                "written post." if source.get("own") else
                "This is SOMEONE ELSE's video: take only its subject and its ideas; write everything in your own "
                "words and your own examples. Do not copy its sentences, and do not name the video or its speaker.")
-        source_rule = (f"\n\nSUBJECT OF THIS POST: the video below (its transcript). {how}\n"
-                       f"--- transcript ---\n{source['text'][:12000]}\n--- end ---")
+        if source.get("kind") == "text":  # the admin's own text
+            how = ("This is the profile owner's OWN writing: keep its ideas, its words and its best lines; "
+                   "shape it into a good post of this profile (length, style, hashtag). Do not add new claims."
+                   if source.get("own") else
+                   "This text is from SOMEWHERE ELSE: take only its subject and its ideas; write everything in "
+                   "your own words and examples. Do not copy its sentences, and do not name its writer.")
+            source_rule = (f"\n\nSUBJECT OF THIS POST: the text below. {how}\n"
+                           f"--- text ---\n{source['text'][:12000]}\n--- end ---")
+        else:
+            source_rule = (f"\n\nSUBJECT OF THIS POST: the video below (its transcript). {how}\n"
+                           f"--- transcript ---\n{source['text'][:12000]}\n--- end ---")
     photo_rule = PHOTO_RULES.get(PICTURE_STYLE.get(acc["id"]), PHOTO_RULES[None])
-    rule6 = ("The post is on the subject of the video above." if source else
+    rule6 = (("The post is on the subject of the text above." if source.get("kind") == "text" else
+              "The post is on the subject of the video above.") if source else
              f"The {count} posts must be on different subjects, and on subjects not written in the last 3 weeks.")
     trend_rule = ""
     if acc.get("use_trends") and trend_list:
@@ -852,6 +862,8 @@ def run_one(draft_id):
             if not tr or not (tr[0].get("transcript") or "").strip():
                 raise RuntimeError("The transcript of this post is not there any more")
             source = {"text": tr[0]["transcript"], "own": bool(d.get("source_own"))}
+        elif (d.get("source_text") or "").strip():  # a post from the admin's own text (SQL 27)
+            source = {"text": d["source_text"], "own": bool(d.get("source_own")), "kind": "text"}
         trend_list = trends() if acc.get("use_trends") and not source else []
         post = write_posts(acc, d["for_date"], 1, trend_list, [d["slot"]], source)[0]
         save(d["account_id"], d["for_date"], d["slot"], post)

@@ -1476,12 +1476,21 @@ Deno.serve(async (req) => {
       }
 
       // posts from a transcript: one extra post of today for every chosen profile
+      // ... or from the admin's own text (written or pasted in the Posts tab; SQL 27)
+      case "social_from_text":
       case "social_from_transcript": {
         if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
-        const tid = String(body.transcript_id ?? "");
-        const { data: tr } = await db.from("transcripts").select("id,status,transcript").eq("id", tid).maybeSingle();
-        if (!tr || tr.status !== "done" || !String(tr.transcript ?? "").trim())
-          return json({ error: "This transcript is not ready" }, 400);
+        const fromText = action === "social_from_text";
+        const tid = fromText ? null : String(body.transcript_id ?? "");
+        const text = fromText ? String(body.text ?? "").trim() : null;
+        if (fromText) {
+          if ((text ?? "").length < 30) return json({ error: "Write a little more (at least 30 letters)" }, 400);
+          if ((text ?? "").length > 20000) return json({ error: "The text is too long (20,000 letters at most)" }, 400);
+        } else {
+          const { data: tr } = await db.from("transcripts").select("id,status,transcript").eq("id", tid).maybeSingle();
+          if (!tr || tr.status !== "done" || !String(tr.transcript ?? "").trim())
+            return json({ error: "This transcript is not ready" }, 400);
+        }
         const ids = Array.isArray(body.accounts) ? (body.accounts as unknown[]).map(String).slice(0, 10) : [];
         const { data: accs } = await db.from("social_accounts").select("id").in("id", ids.length ? ids : ["-"]);
         if (!accs?.length) return json({ error: "Choose at least one profile" }, 400);
@@ -1512,6 +1521,7 @@ Deno.serve(async (req) => {
               slot,
               status: "writing",
               source_transcript_id: tid,
+              ...(fromText ? { source_text: text } : {}),
               source_own: body.own === true,
             })
             .select("id")
@@ -1524,7 +1534,10 @@ Deno.serve(async (req) => {
           await db.from("social_drafts").update({ status: "error", error: err }).in("id", made);
           return json({ error: err }, 502);
         }
-        await logActivity(me, "social_from_transcript", { transcript: tid, posts: made.length });
+        await logActivity(me, fromText ? "social_from_text" : "social_from_transcript", {
+          ...(fromText ? { letters: (text ?? "").length } : { transcript: tid }),
+          posts: made.length,
+        });
         return json({ ok: true, count: made.length, date: today });
       }
 

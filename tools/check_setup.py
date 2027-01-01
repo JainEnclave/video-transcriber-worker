@@ -44,7 +44,7 @@ r = get("social_stats", {"select": "id", "source": "eq.style"})
 print("style example rows:", len(r.json()) if r.ok else f"HTTP {r.status_code}")
 
 print("\n=== edge function: last time each new action was used (from the activity log) ===")
-for a, since in [("transcript_rename_speakers", "12-30 08:08"), ("translate", "12-30 17:44"),
+for a, since in [("social_from_text", "01-01 latest"), ("transcript_rename_speakers", "12-30 08:08"), ("translate", "12-30 17:44"),
                  ("social_from_transcript", "12-31 08:19"), ("transcript_from_download", "12-31 08:19")]:
     r = get("activity", {"select": "created_at", "action": f"eq.{a}", "order": "created_at.desc", "limit": "1"})
     rows = r.json() if r.ok else []
@@ -85,7 +85,7 @@ try:
         todo += [("/assets/" + m) for m in _re.findall(r'["/]([\w-]+-[\w-]{6,}\.js)', js) if "/assets/" + m not in seen]
     for label, s in [("Product reel music (12-31)", "My music file"), ("Editor: soft change (12-31 latest)", "Soft change between the videos"),
                      ("faster start (12-31 latest)", "Opening…"), ("Make a post (12-31)", "This is my own video"),
-                     ("Translator (12-30)", "Word to word"), ("Posted leaves the app (01-01)", "removed from the app")]:
+                     ("Translator (12-30)", "Word to word"), ("Posted leaves the app (01-01)", "removed from the app"), ("Post from my text (01-01)", "This is my own writing")]:
         print(f"{label}: {'YES' if s in text else 'no'}")
     print("files read:", len(seen))
 except Exception as e:  # noqa: BLE001

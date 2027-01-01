@@ -272,6 +272,11 @@ def used_refs():
                         refs.add(ph.get("ref") or ph.get("page") or "")
             except Exception as e:  # noqa: BLE001 - without the list, photos can only repeat more
                 log("used photos", e)
+            try:  # posts that left the app (posted, or 11 PM) keep their photo ids here (SQL 26)
+                for row in sb("GET", "social_memory", {"select": "photo_refs", "for_date": f"gte.{since}"}):
+                    refs.update(row.get("photo_refs") or [])
+            except Exception as e:  # noqa: BLE001
+                log("used photos (memory)", e)
             refs.discard("")
             _used_refs = refs
         return _used_refs
@@ -490,7 +495,14 @@ def recent_lines(acc_id, day):
         "select": "body", "account_id": f"eq.{acc_id}", "for_date": f"gte.{since}",
         "status": "in.(ready,approved,posted)", "order": "for_date.desc", "limit": "40",
     })
-    return [re.sub(r"\s+", " ", r["body"] or "")[:120] for r in rows if r.get("body")]
+    out = [re.sub(r"\s+", " ", r["body"] or "")[:120] for r in rows if r.get("body")]
+    try:  # posts that left the app (posted, or 11 PM): their first line is kept (SQL 26)
+        mem = sb("GET", "social_memory", {"select": "line", "account_id": f"eq.{acc_id}", "for_date": f"gte.{since}",
+                                          "order": "for_date.desc", "limit": "40"})
+        out += [m["line"] for m in mem if m.get("line")]
+    except Exception as e:  # noqa: BLE001
+        log("recent lines (memory)", e)
+    return out[:60]
 
 
 # Every post gets its own form and way of writing. The form turns with the date, the slot and the
@@ -702,6 +714,11 @@ def run_day(day):
     accounts = sb("GET", "social_accounts", {"select": "*", "active": "eq.true", "order": "sort.asc"})
     have = sb("GET", "social_drafts", {"select": "id,account_id,slot,status", "for_date": f"eq.{day}"})
     done = {(d["account_id"], d["slot"]) for d in have if d["status"] not in ("writing", "error")}
+    try:  # posted posts left the app (SQL 26): never write them again
+        done |= {(m["account_id"], m["slot"]) for m in sb("GET", "social_memory", {
+            "select": "account_id,slot", "for_date": f"eq.{day}", "how": "eq.posted"})}
+    except Exception as e:  # noqa: BLE001
+        log("posted posts (memory)", e)
     trend_list = trends() if any(a.get("use_trends") for a in accounts) else []
     made, problems = 0, []
 

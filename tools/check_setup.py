@@ -90,3 +90,16 @@ try:
     print("files read:", len(seen))
 except Exception as e:  # noqa: BLE001
     print("could not read the app:", type(e).__name__)
+
+print("\n=== Posts tab now (counts only) ===")
+from datetime import datetime, timedelta, timezone
+today = (datetime.now(timezone.utc) + timedelta(hours=5, minutes=30)).date().isoformat()
+r = get("social_drafts", {"select": "for_date,status"})
+rows = r.json() if r.ok else []
+old = [x for x in rows if x["for_date"] < today]
+now_ = [x for x in rows if x["for_date"] >= today]
+cnt = lambda xs, s: sum(1 for x in xs if (x["status"] == "posted") == s)  # noqa: E731
+print(f"today ({today}) IST: {len(now_)} posts ({cnt(now_, True)} posted)")
+print(f"older days: {len(old)} posts ({cnt(old, True)} posted, {cnt(old, False)} not posted), days: {len({x['for_date'] for x in old})}")
+print("writing now:", sum(1 for x in rows if x["status"] == "writing"))
+print("SQL 26 run:", get("social_memory", {"select": "id", "limit": "0"}).status_code == 200)

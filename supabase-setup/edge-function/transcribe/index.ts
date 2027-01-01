@@ -95,9 +95,19 @@ function detectPlatform(u: URL): string {
 
 /** Morning posts. Safe without a login: it only starts the writing of today's MISSING posts,
  * and at most once in 20 minutes. */
+// photo files of posts that were deleted (posted, or 11 PM): SQL 26 lists them, here they are removed
+async function emptyPhotoTrash(): Promise<void> {
+  const { data } = await db.from("social_photo_trash").select("path").limit(500);
+  const paths = (data ?? []).map((r) => r.path as string);
+  if (!paths.length) return;
+  const { error } = await db.storage.from("social").remove(paths);
+  if (!error) await db.from("social_photo_trash").delete().in("path", paths);
+}
+
 async function cronSocial(): Promise<Response> {
   const today = istToday();
-  const [{ count: active }, { count: have }, { data: last }] = await Promise.all([
+  await emptyPhotoTrash().catch(() => {});
+  const [{ count: active }, { count: have }, { data: last }, { data: gone }] = await Promise.all([
     db.from("social_accounts").select("id", { count: "exact", head: true }).eq("active", true),
     db
       .from("social_drafts")
@@ -106,8 +116,11 @@ async function cronSocial(): Promise<Response> {
       .lte("slot", 2) // the day's 2 posts; posts from a transcript (3, 4, ...) are extra
       .neq("status", "error"),
     db.from("social_cron").select("last_at").eq("id", 1).maybeSingle(),
+    // today's posts that were posted and left the app (SQL 26) count as there
+    db.from("social_memory").select("account_id,slot").eq("for_date", today).lte("slot", 2),
   ]);
-  if ((have ?? 0) >= (active ?? 0) * 2) return json({ ok: true, skipped: "all posts are there" });
+  const goneCount = new Set((gone ?? []).map((g) => `${g.account_id}:${g.slot}`)).size;
+  if ((have ?? 0) + goneCount >= (active ?? 0) * 2) return json({ ok: true, skipped: "all posts are there" });
   if (last?.last_at && Date.now() - new Date(last.last_at).getTime() < 20 * 60_000)
     return json({ ok: true, skipped: "started a short time ago" });
   await db.from("social_cron").upsert({ id: 1, last_at: new Date().toISOString() });
@@ -1402,10 +1415,12 @@ Deno.serve(async (req) => {
       case "social_list": {
         if (!me.isAdmin) return json({ error: "Only the admin can do this" }, 403);
         const date = /^\d{4}-\d{2}-\d{2}$/.test(String(body.date ?? "")) ? String(body.date) : istToday();
-        const [acc, drafts, days] = await Promise.all([
+        await emptyPhotoTrash().catch(() => {});
+        const [acc, drafts, days, gone] = await Promise.all([
           db.from("social_accounts").select("*").order("sort", { ascending: true }),
           db.from("social_drafts").select("*").eq("for_date", date).order("slot", { ascending: true }),
           db.from("social_drafts").select("for_date,status").order("for_date", { ascending: false }).limit(400),
+          db.from("social_memory").select("account_id,slot,how").eq("for_date", date),
         ]);
         if (acc.error) throw acc.error;
         if (drafts.error) throw drafts.error;
@@ -1438,6 +1453,8 @@ Deno.serve(async (req) => {
           today: istToday(),
           accounts: acc.data ?? [],
           drafts: drafts.data ?? [],
+          // posts of this day that left the app (posted, or deleted at 11 PM)
+          gone: gone.data ?? [],
           days: Object.entries(byDay).slice(0, 30).map(([d, v]) => ({ date: d, ...v })),
         });
       }
@@ -1478,7 +1495,14 @@ Deno.serve(async (req) => {
             .eq("for_date", today)
             .order("slot", { ascending: false })
             .limit(1);
-          const slot = Math.max(3, Number(last?.[0]?.slot ?? 0) + 1);
+          const { data: lastGone } = await db
+            .from("social_memory")
+            .select("slot")
+            .eq("account_id", a.id)
+            .eq("for_date", today)
+            .order("slot", { ascending: false })
+            .limit(1);
+          const slot = Math.max(3, Number(last?.[0]?.slot ?? 0) + 1, Number(lastGone?.[0]?.slot ?? 0) + 1);
           if (slot > 20) return json({ error: "Too many posts for today on one profile" }, 400);
           const { data: row, error } = await db
             .from("social_drafts")
@@ -1565,6 +1589,17 @@ Deno.serve(async (req) => {
         const { data, error } = await db.from("social_drafts").update(f).eq("id", id).select("*").maybeSingle();
         if (error) throw error;
         if (!data) return json({ error: "This post was not found" }, 404);
+        if (data.status === "posted") {
+          // posted: the post and its photos leave the app; a short memory stays (SQL 26)
+          const { data: files, error: fe } = await db.rpc("social_forget", { p_ids: [id] });
+          if (fe) return json({ error: "Marked as posted, but could not remove it: " + fe.message }, 500);
+          const paths = (files ?? []) as string[];
+          if (paths.length) {
+            const { error: re } = await db.storage.from("social").remove(paths);
+            if (!re) await db.from("social_photo_trash").delete().in("path", paths);
+          }
+          return json({ item: null, deleted: true });
+        }
         return json({ item: data });
       }
 

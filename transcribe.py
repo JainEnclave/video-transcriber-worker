@@ -76,8 +76,35 @@ MUSIC_RULE_LYRICS = (
 )
 
 
-def build_prompt(include_lyrics: bool) -> str:
-    return PROMPT.replace("{music_rule}", MUSIC_RULE_LYRICS if include_lyrics else MUSIC_RULE_SPEECH)
+# "original" (SQL 28): the words as spoken, in their own language and script, not translated
+ORIGINAL_RULES = """1. Write the words in the SAME language in which they are spoken. Do NOT translate.
+   Use that language's own script: Hindi, Marathi, Sanskrit in Devanagari; English in English letters;
+   Gujarati, Bengali, Punjabi, Tamil, Telugu, Kannada, Malayalam, Odia in their own scripts; Urdu in
+   Urdu script. If the speaker mixes languages (for example Hindi with English words), write each part
+   exactly as spoken; in a Hindi sentence write the mixed-in English words in Devanagari.
+2. The very first line of your answer must be only: LANGUAGE: <the main spoken language, in English>
+   (for example LANGUAGE: English). Then a blank line, then the transcript.
+3. Speaker labels (rule 5b) are in the spoken language too (for example Man 1:, Woman 1: in English)."""
+
+
+def build_prompt(include_lyrics: bool, original: bool = False) -> str:
+    p = PROMPT.replace("{music_rule}", MUSIC_RULE_LYRICS if include_lyrics else MUSIC_RULE_SPEECH)
+    if original:
+        i, j = p.index("1. Output only in Hindi"), p.index("4. Do not summarize")
+        p = p[:i] + ORIGINAL_RULES + "\n" + p[j:]
+        p = p.replace("Treat sung words like spoken words for rules 2 and 3.", "Treat sung words like spoken words.")
+        p = p.replace("[कोई बोली नहीं]", "[no speech]")
+    return p
+
+
+LANG_LINE = re.compile(r"^\s*LANGUAGE\s*:\s*([^\n]{1,40})\s*$", re.M | re.I)
+
+
+def take_language(text):
+    """the original transcript starts (each piece) with 'LANGUAGE: x'; returns (x, text without it)"""
+    found = LANG_LINE.findall(text or "")
+    lang = next((f.strip().strip(".") for f in found if f.strip()), None)
+    return lang, LANG_LINE.sub("", text or "")
 
 
 # ---------------------------------------------------------------- Supabase --
@@ -786,7 +813,14 @@ def srt_main():
     try:
         if is_upload(url):
             raise RuntimeError("The file is no longer kept, so an SRT cannot be made for it.")
-        prompt = SRT_PROMPT.replace(
+        prompt = SRT_PROMPT
+        if job.get("srt_language") == "original":  # SQL 28: subtitles in the spoken language
+            prompt = prompt.replace(
+                "1. Text only in Hindi, in Devanagari script. Keep English words the speaker mixes in, written in "
+                "Devanagari. If the speaker speaks another language, translate faithfully into simple Hindi.",
+                "1. Text in the SAME language in which it is spoken, in that language's own script (English in "
+                "English letters, Hindi in Devanagari, and so on). Do NOT translate. Mixed languages: as spoken.")
+        prompt = prompt.replace(
             "{music_rule}",
             "5. Also subtitle sung words (songs, bhajans, mantras)."
             if job.get("include_lyrics")
@@ -861,8 +895,9 @@ def main():
         log(f"title found={bool(title)} duration={duration}")
 
         include_lyrics = bool(job.get("include_lyrics"))
-        prompt = build_prompt(include_lyrics)
-        log(f"include_lyrics={include_lyrics}")
+        original = job.get("language") == "original"
+        prompt = build_prompt(include_lyrics, original)
+        log(f"include_lyrics={include_lyrics} original={original}")
 
         if platform == "youtube":
             try:
@@ -873,8 +908,11 @@ def main():
         else:
             text = transcribe_by_download(url, prompt)
 
+        lang = None
+        if original:
+            lang, text = take_language(text)
         text = clean(text)
-        sb_update(status="done", transcript=text, error=None)
+        sb_update(status="done", transcript=text, error=None, **({"source_lang": lang[:40]} if lang else {}))
         log("DONE")
         if is_upload(url) and _upload_parts(url)[0] == "recordings":
             storage_delete(url)  # the uploaded file is not needed any more (a downloaded file stays)
@@ -883,7 +921,8 @@ def main():
             gist = watch_summary(text)
             _notify(job, "New video: " + (title or "YouTube")[:60], (gist or "Transcript ready.")[:160])
         else:
-            _notify(job, "Transcript ready", title or "Your Hindi transcript is ready.")
+            _notify(job, "Transcript ready", title or ("Your transcript is ready." if original
+                                                       else "Your Hindi transcript is ready."))
     except Exception as e:  # noqa: BLE001
         msg = str(e)
         log("FAILED:", msg)

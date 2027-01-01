@@ -990,6 +990,8 @@ Deno.serve(async (req) => {
           url: u.toString(),
           platform: detectPlatform(u),
           include_lyrics: body.lyrics === true,
+          // "original": as spoken, in its own language (SQL 28); otherwise Hindi as before
+          ...(body.language === "original" ? { language: "original" } : {}),
           user_id: me.userId,
         });
         if (error) {
@@ -1020,6 +1022,8 @@ Deno.serve(async (req) => {
           platform: "other",
           title: name,
           include_lyrics: body.lyrics === true,
+          // "original": as spoken, in its own language (SQL 28); otherwise Hindi as before
+          ...(body.language === "original" ? { language: "original" } : {}),
           user_id: me.userId,
         });
         if (error) {
@@ -1038,7 +1042,7 @@ Deno.serve(async (req) => {
       case "list": {
         let q = db
           .from("transcripts")
-          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,keep,folder,backed_up_at,summary,watch_id,created_at,updated_at,transcript,user_id")
+          .select("id,url,platform,title,status,error,include_lyrics,srt_status,source_lang,language,srt_language,keep,folder,backed_up_at,summary,watch_id,created_at,updated_at,transcript,user_id")
           .order("created_at", { ascending: false })
           .limit(100);
         if (!me.isAdmin) q = q.eq("user_id", me.userId).gte("created_at", userCutoff());
@@ -1113,12 +1117,17 @@ Deno.serve(async (req) => {
       }
 
       case "make_srt": {
-        const row = await ownedRow("transcripts", id, me, "id,url,title,status,srt_status");
+        const row = await ownedRow("transcripts", id, me, "id,url,title,status,srt_status,language");
         if (String(row.url).startsWith("upload://"))
           throw new HttpError(400, "An SRT can be made only for video links. Your own file is not kept after the transcript.");
         if (row.status !== "done") throw new HttpError(400, "The transcript is not ready yet.");
         if (row.srt_status === "pending" || row.srt_status === "processing") return json({ ok: true });
-        const { error } = await db.from("transcripts").update({ srt_status: "pending", srt: null }).eq("id", id);
+        // the subtitles' language: asked for, or the transcript's own (SQL 28)
+        const srtLang = body.language === "original" || body.language === "hindi" ? body.language : row.language;
+        const { error } = await db
+          .from("transcripts")
+          .update({ srt_status: "pending", srt: null, ...(srtLang === "original" ? { srt_language: "original" } : { srt_language: null }) })
+          .eq("id", id);
         if (error) throw error;
         const err = await dispatch(`srt:${id}`);
         if (err) {

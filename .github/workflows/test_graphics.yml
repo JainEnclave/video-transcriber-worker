@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write   # only to put the sample videos on the a2-samples branch
 
 jobs:
   sample:
@@ -40,8 +40,10 @@ jobs:
           HYPERFRAMES_NO_TELEMETRY: "1"
           DO_NOT_TRACK: "1"
         run: python tools/graphics_sample.py
-      - uses: actions/upload-artifact@v4
-        with:
-          name: graphics-samples
-          path: samples/
-          retention-days: 3
+      - name: Put the samples on the a2-samples branch (sample reels only, no personal data)
+        run: |
+          cd samples
+          git init -q -b a2-samples
+          git -c user.name="sample-bot" -c user.email="noreply@github.com" add .
+          git -c user.name="sample-bot" -c user.email="noreply@github.com" commit -q -m "A2 sample reels"
+          git push -q -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" a2-samples

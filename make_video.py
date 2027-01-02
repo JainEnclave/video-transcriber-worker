@@ -1332,10 +1332,12 @@ def logo_overlay(pos, W, bottom_gap=0.04):
 
 
 def final_mix(silent, narration, music, subs, total, vertical, is_user, out, logo=None, W=None,
-              logo_pos="top_right"):
-    """Pictures + narration + soft music (+ burnt-in subtitles, + logo in the corner) -> the final mp4."""
+              logo_pos="top_right", photo_look=True):
+    """Pictures + narration + soft music (+ burnt-in subtitles, + logo in the corner) -> the final mp4.
+    photo_look=False for graphics scenes: their colours are already exact (no extra contrast / dark corners)."""
     # a light, even look: a little more contrast and colour, soft dark corners, a touch of sharpness
-    look = "eq=contrast=1.05:saturation=1.12:gamma=0.98,vignette=angle=0.45,unsharp=5:5:0.35:5:5:0"
+    look = ("eq=contrast=1.05:saturation=1.12:gamma=0.98,vignette=angle=0.45,unsharp=5:5:0.35:5:5:0"
+            if photo_look else "null")
     vf = f"{look},ass={subs}" if subs else look
     logo_in, logo_fc = [], ""
     if logo and W:
@@ -1547,6 +1549,66 @@ def write_ass(caps, W, H, path: Path, style="classic", highlight=False, font=FON
         lines.append(f"Dialogue: 1,{ass_time(st)},{ass_time(total)},End,,0,0,0,,{{\\fad(300,0)}}{esc_ass(end_text)}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
+
+
+def ass_colour(hex_rgb, alpha="00"):
+    """#RRGGBB -> ASS &HAABBGGRR."""
+    h = hex_rgb.lstrip("#")
+    return f"&H{alpha}{h[4:6]}{h[2:4]}{h[0:2]}".upper()
+
+
+def word_groups(words, offset, max_words):
+    """Like captions_from_words, but keeps each word's own time: [[(start, end, word)], ...]."""
+    groups, cur = [], []
+    for i, (st, en, w) in enumerate(words):
+        cur.append((offset + st, offset + en, w))
+        nxt = words[i + 1][0] if i + 1 < len(words) else en
+        if len(cur) >= max_words or re.search(r"[।॥!?,\.]$", w) or nxt - en >= 0.25:
+            groups.append(cur)
+            cur = []
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def write_ass_wordbox(groups, W, H, path: Path, text="#FFFFFF", box="#F08A24", active="#FFFFFF",
+                      outline=True, font=FONT, bottom=0.14):
+    """New caption look: the line stays on screen and a coloured box sits behind the word being spoken.
+    Layer 0 = the whole line; layer 1 = the same line with only the spoken word (and its box) visible,
+    so both layers line up exactly."""
+    vertical = H > W
+    fs = int(H * (0.040 if vertical else 0.052))
+    mv = int(H * (bottom if vertical else 0.07))
+    pad = max(4, int(fs * 0.16))
+    tc, bc, ac = ass_colour(text), ass_colour(box), ass_colour(active)
+    ol = max(2, int(fs * 0.07)) if outline else 0
+    lines = [
+        "[Script Info]", "ScriptType: v4.00+", f"PlayResX: {W}", f"PlayResY: {H}", "WrapStyle: 0", "",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, "
+        "Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+        f"Style: Line,{font},{fs},{tc},{tc},&H00000000,&H80000000,-1,0,0,0,100,100,0,0,"
+        f"1,{ol},0,2,{int(W * 0.08)},{int(W * 0.08)},{mv},1",
+        f"Style: Box,{font},{fs},{ac},{ac},{bc},&HFF000000,-1,0,0,0,100,100,0,0,"
+        f"3,{pad},0,2,{int(W * 0.08)},{int(W * 0.08)},{mv},1",
+        "", "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    ]
+    hide, show = "{\\1a&HFF&\\3a&HFF&}", "{\\1a&H00&\\3a&H00&}"
+    for gi, g in enumerate(groups):
+        g_end = g[-1][1]
+        nxt = groups[gi + 1][0][0] if gi + 1 < len(groups) else None
+        if nxt is not None and 0 < nxt - g_end < 0.6:
+            g_end = nxt                      # no flicker between lines
+        g_end = max(g_end, g[0][0] + 0.4)
+        ws = [esc_ass(w) for _, _, w in g]
+        lines.append(f"Dialogue: 0,{ass_time(g[0][0])},{ass_time(g_end)},Line,,0,0,0,,{' '.join(ws)}")
+        for k, (st, en, _w) in enumerate(g):
+            e = g[k + 1][0] if k + 1 < len(g) else g_end
+            txt = " ".join((show if j == k else hide) + w for j, w in enumerate(ws))
+            lines.append(f"Dialogue: 1,{ass_time(st)},{ass_time(max(e, st + 0.08))},Box,,0,0,0,,{txt}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 # ------------------------------------------------------ video -> reel(s) --
 # job["clip"] = {"source": link or upload://recordings/<path>, "mode": "best"|"part", "count": 1-5,

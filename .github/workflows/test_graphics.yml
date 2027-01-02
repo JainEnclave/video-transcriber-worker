@@ -1,0 +1,47 @@
+name: Test animated graphics (A2 sample)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sample:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: ffmpeg (static build)
+        run: |
+          mkdir -p "$HOME/ffmpeg"
+          curl -sSL https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+            | tar xJ --strip-components=2 -C "$HOME/ffmpeg" --wildcards '*/bin/ffmpeg' '*/bin/ffprobe'
+          echo "$HOME/ffmpeg" >> "$GITHUB_PATH"
+      - name: Fonts (Mukta for captions, Noto for Hindi)
+        run: |
+          sudo apt-get install -y -qq --no-install-recommends fonts-noto-core || {
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends fonts-noto-core; }
+          fc-cache -f >/dev/null
+      - name: Python packages
+        run: pip install --quiet -r requirements.txt
+      - name: Chrome check
+        run: google-chrome --version
+      - name: Make the samples
+        env:
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+          HYPERFRAMES_NO_TELEMETRY: "1"
+          DO_NOT_TRACK: "1"
+        run: python tools/graphics_sample.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: graphics-samples
+          path: samples/
+          retention-days: 3

@@ -1,0 +1,17 @@
+name: test azure voice
+
+# Run by hand: one Hindi sentence in Madhur and Swara from Azure Speech, with word timing. Saves nothing.
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install --quiet azure-cognitiveservices-speech
+      - env:
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+        run: python tools/test_azure_tts.py

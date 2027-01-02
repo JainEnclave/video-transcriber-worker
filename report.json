@@ -1,0 +1,26 @@
+{
+ "voice_seconds": 3.6,
+ "voice_chars": 317,
+ "total_seconds": 41.763,
+ "words_timed": 67,
+ "steel_reel": {
+  "render_seconds": 130.5,
+  "mix_seconds": 8.9,
+  "mb": 4.15
+ },
+ "steel_long": {
+  "render_seconds": 117.1,
+  "mix_seconds": 8.6,
+  "mb": 2.8
+ },
+ "orange_reel": {
+  "render_seconds": 117.9,
+  "mix_seconds": 8.3,
+  "mb": 4.24
+ },
+ "dark_reel": {
+  "render_seconds": 117.4,
+  "mix_seconds": 8.4,
+  "mb": 4.06
+ }
+}

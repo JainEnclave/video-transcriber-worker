@@ -85,7 +85,7 @@ try:
         todo += [("/assets/" + m) for m in _re.findall(r'["/]([\w-]+-[\w-]{6,}\.js)', js) if "/assets/" + m not in seen]
     for label, s in [("Product reel music (12-31)", "My music file"), ("Editor: soft change (12-31 latest)", "Soft change between the videos"),
                      ("faster start (12-31 latest)", "Opening…"), ("Make a post (12-31)", "This is my own video"),
-                     ("Translator (12-30)", "Word to word"), ("Posted leaves the app (01-01)", "removed from the app"), ("Post from my text (01-01)", "This is my own writing"), ("Original language (01-02)", "जैसा बोला गया")]:
+                     ("Translator (12-30)", "Word to word"), ("Posted leaves the app (01-01)", "removed from the app"), ("Post from my text (01-01)", "This is my own writing"), ("Original language (01-02)", "जैसा बोला गया"), ("Old voice button (A1)", "Make with the old voice")]:
         print(f"{label}: {'YES' if s in text else 'no'}")
     print("files read:", len(seen))
 except Exception as e:  # noqa: BLE001

@@ -660,6 +660,21 @@ async function vapidPublicKey(): Promise<string> {
   return again.value;
 }
 
+/** Azure Speech letters used this month (Free F0: 5 lakh a month), from job_metrics (SQL 29) */
+async function azureThisMonth() {
+  const start = new Date();
+  start.setUTCDate(1);
+  start.setUTCHours(0, 0, 0, 0);
+  const { data, error } = await db
+    .from("job_metrics")
+    .select("chars,requests")
+    .eq("engine", "azure")
+    .gte("created_at", start.toISOString());
+  if (error) return null;
+  const chars = (data ?? []).reduce((a, r) => a + (r.chars ?? 0), 0);
+  return { chars, requests: (data ?? []).reduce((a, r) => a + (r.requests ?? 0), 0), free: 500_000 };
+}
+
 async function githubRunsThisMonth() {
   const token = Deno.env.get("GITHUB_TOKEN");
   const repo = Deno.env.get("GITHUB_REPO");
@@ -873,6 +888,7 @@ async function adminAction(action: string, body: Record<string, unknown>, me: Me
         served_bytes: servedBytes,
         served_count: (served ?? []).length,
         github: await githubRunsThisMonth(),
+        azure: await azureThisMonth(),
         active_users_24h: activeUsers ?? 0,
       });
     }
@@ -2439,12 +2455,20 @@ Deno.serve(async (req) => {
       case "retry_video": {
         const row = await ownedRow("videos", id, me, "id,user_id");
         if (row.user_id) await takeQuota(me, "video", id);
+        // "Make with the old voice" (SQL 29): the user's own choice after an Azure error
+        const oldVoice = body.voice_engine === "edge";
         const { error } = await db
           .from("videos")
-          .update({ status: "pending", error: null, progress: null, updated_at: new Date().toISOString() })
+          .update({
+            status: "pending",
+            error: null,
+            progress: null,
+            updated_at: new Date().toISOString(),
+            ...(oldVoice ? { voice_engine: "edge" } : {}),
+          })
           .eq("id", id);
         if (error) throw error;
-        await logActivity(me, "video_retry", { id });
+        await logActivity(me, "video_retry", { id, ...(oldVoice ? { voice: "old" } : {}) });
         const err = await dispatch(id, "make_video.yml");
         if (err) {
           await db.from("videos").update({ status: "error", error: err }).eq("id", id);

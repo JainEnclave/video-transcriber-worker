@@ -698,6 +698,9 @@ class AzureVoiceError(RuntimeError):
 AZURE_PER_MIN = 18            # Free F0: 20 requests per 60 s (not adjustable); stay a little under
 AZURE_BATCH_SENTENCES = 12    # sentences in one request (Free F0: up to 10 min audio, 50 voice tags)
 AZURE_BATCH_CHARS = 2500
+AZURE_COMMA_MS = 350          # stop at a comma inside a sentence
+# stop after a sentence (Azure): full stop / ? / ! -> 0.65 s, comma or no sign -> 0.35 s, paragraph -> 1.0 s
+AZURE_PAUSE = {0.45: 0.65, 0.3: 0.35, 0.8: 1.0}
 _azure_calls = []
 _azure_lock = threading.Lock()
 AZURE_STATS = {"chars": 0, "requests": 0, "seconds": 0.0}
@@ -737,8 +740,11 @@ def _azure_say(items, out_path):
 
     parts = []
     for i, (text, voice, rate, pitch) in enumerate(items):
+        # a short stop at every comma / semicolon inside the sentence (Azure runs on without it;
+        # its own "Comma-exact" setting does not work together with word timing)
+        spoken = re.sub(r"([,،;:])\s+", rf'\1<break time="{AZURE_COMMA_MS}ms"/> ', _xml(text))
         parts.append(f'<voice name="{voice}"><prosody rate="{rate}" pitch="{pitch}">'
-                     f'<bookmark mark="s{i}"/>{_xml(text)}</prosody></voice>')
+                     f'<bookmark mark="s{i}"/>{spoken}</prosody></voice>')
     ssml = ('<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="hi-IN">'
             + "".join(parts) + "</speak>")
     last = ""
@@ -2056,6 +2062,8 @@ def main():
                 offset += d
                 if i < len(sentences) - 1:
                     pd = 0.8 if i in para_ends else pause_after(sent)
+                    if engine == "azure":
+                        pd = AZURE_PAUSE.get(pd, pd)
                     if speakers and sent_speaker[i] != sent_speaker[i + 1]:
                         pd = max(pd, 0.55)  # the other one starts speaking
                     if pd not in pauses:

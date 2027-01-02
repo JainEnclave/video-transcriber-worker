@@ -100,6 +100,9 @@ jobs:
           UNSPLASH_ACCESS_KEY: ${{ secrets.UNSPLASH_ACCESS_KEY }}
           POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
           FREESOUND_API_KEY: ${{ secrets.FREESOUND_API_KEY || secrets.FREESOUND_API_KEYS }}
+          # Azure Speech (Hindi Madhur / Swara); without them the old voice is used
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
           # big admin videos (over 48 MB) go to this private repo as Releases
           MEDIA_REPO: ${{ vars.MEDIA_REPO || 'JainEnclave/video-transcriber-media' }}
           MEDIA_TOKEN: ${{ secrets.MEDIA_TOKEN }}

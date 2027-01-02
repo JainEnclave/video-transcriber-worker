@@ -1,0 +1,19 @@
+name: test azure video voice
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get -qq update && sudo apt-get -qq install -y ffmpeg >/dev/null
+      - run: pip install --quiet --upgrade -r requirements.txt
+      - env:
+          SUPABASE_URL: http://unused
+          SUPABASE_SERVICE_ROLE_KEY: unused
+          AZURE_SPEECH_KEY: ${{ secrets.AZURE_SPEECH_KEY }}
+          AZURE_SPEECH_REGION: ${{ secrets.AZURE_SPEECH_REGION }}
+        run: PYTHONPATH=. python tools/test_azure_video.py

@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -37,6 +38,9 @@ PEXELS_KEY = (os.environ.get("PEXELS_API_KEY") or "").strip()
 UNSPLASH_KEY = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
 POLLINATIONS_KEY = (os.environ.get("POLLINATIONS_API_KEY") or "").strip()
 FREESOUND_KEY = (os.environ.get("FREESOUND_API_KEY") or "").strip()
+# Azure Speech (official Microsoft voices, same Madhur / Swara). The key is never logged.
+AZURE_KEY = (os.environ.get("AZURE_SPEECH_KEY") or "").strip()
+AZURE_REGION = (os.environ.get("AZURE_SPEECH_REGION") or "").strip()
 # Big admin videos go to a separate PRIVATE repo (this worker repo is public)
 GH_TOKEN = (os.environ.get("MEDIA_TOKEN") or "").strip()
 GH_REPO = (os.environ.get("MEDIA_REPO") or "").strip()
@@ -683,6 +687,138 @@ async def _edge_tts(text, voice, out_path, rate="+0%", pitch="+0Hz"):
             elif ch["type"] == "WordBoundary":
                 words.append((ch["offset"] / 1e7, (ch["offset"] + ch["duration"]) / 1e7, ch["text"]))
     return words
+
+
+# ------------------------------------------------------------ Azure voice --
+class AzureVoiceError(RuntimeError):
+    """Azure could not make the voice. The video stops with this message; there is NO silent switch
+    to the old voice (the app offers a button "make with the old voice" instead)."""
+
+
+AZURE_PER_MIN = 18            # Free F0: 20 requests per 60 s (not adjustable); stay a little under
+AZURE_BATCH_SENTENCES = 12    # sentences in one request (Free F0: up to 10 min audio, 50 voice tags)
+AZURE_BATCH_CHARS = 2500
+_azure_calls = []
+_azure_lock = threading.Lock()
+AZURE_STATS = {"chars": 0, "requests": 0, "seconds": 0.0}
+
+
+def voice_engine(job):
+    """"azure" for Hindi AI voices once the key is there; "edge" (the old voice) otherwise, or when
+    the user chose "make with the old voice" (videos.voice_engine = 'edge')."""
+    if job.get("voice_engine") == "edge":
+        return "edge"
+    if AZURE_KEY and AZURE_REGION and lang_of(job) == "hindi" and job.get("voice") in ("ai_male", "ai_female"):
+        return "azure"
+    return "edge"
+
+
+def _azure_wait():
+    while True:
+        with _azure_lock:
+            now = time.time()
+            while _azure_calls and now - _azure_calls[0] > 60:
+                _azure_calls.pop(0)
+            if len(_azure_calls) < AZURE_PER_MIN:
+                _azure_calls.append(now)
+                return
+            wait = 60.5 - (now - _azure_calls[0])
+        time.sleep(max(0.5, wait))
+
+
+def _xml(t):
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _azure_say(items, out_path):
+    """items: [(text, voice, rate, pitch)]. One request. Returns (marks, words): the audio offset (s)
+    of each item's start, and [(start, end, text)] of every spoken word."""
+    import azure.cognitiveservices.speech as speechsdk
+
+    parts = []
+    for i, (text, voice, rate, pitch) in enumerate(items):
+        parts.append(f'<voice name="{voice}"><prosody rate="{rate}" pitch="{pitch}">'
+                     f'<bookmark mark="s{i}"/>{_xml(text)}</prosody></voice>')
+    ssml = ('<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="hi-IN">'
+            + "".join(parts) + "</speak>")
+    last = ""
+    for attempt in range(4):
+        _azure_wait()
+        cfg = speechsdk.SpeechConfig(subscription=AZURE_KEY, region=AZURE_REGION)
+        cfg.set_speech_synthesis_output_format(speechsdk.SpeechSynthesisOutputFormat.Riff24Khz16BitMonoPcm)
+        syn = speechsdk.SpeechSynthesizer(speech_config=cfg,
+                                          audio_config=speechsdk.audio.AudioOutputConfig(filename=str(out_path)))
+        marks, words = {}, []
+        syn.bookmark_reached.connect(lambda e: marks.__setitem__(e.text, e.audio_offset / 1e7))
+        syn.synthesis_word_boundary.connect(lambda e: words.append(
+            (e.audio_offset / 1e7, e.audio_offset / 1e7 + e.duration.total_seconds(), e.text))
+            if str(e.boundary_type).endswith("Word") else None)
+        r = syn.speak_ssml_async(ssml).get()
+        del syn
+        if r.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
+            with AZURE_STATS_LOCK:
+                AZURE_STATS["chars"] += sum(len(t) for t, *_ in items)
+                AZURE_STATS["requests"] += 1
+            return [marks.get(f"s{i}", 0.0) for i in range(len(items))], words
+        d = r.cancellation_details
+        detail = (d.error_details or "").replace(AZURE_KEY, "***")
+        code = str(getattr(d, "error_code", ""))
+        last = f"{code} {detail}".strip()[:200]
+        log(f"Azure voice attempt {attempt + 1} failed: {last}")
+        low = last.lower()
+        if "401" in low or "authentication" in low or "forbidden" in low or "403" in low:
+            raise AzureVoiceError("Azure voice: the key or region is not right (AZURE_SPEECH_KEY / "
+                                  "AZURE_SPEECH_REGION). Use 'Make with the old voice' or fix the key.")
+        if "quota" in low or ("exceeded" in low and "month" in low):
+            raise AzureVoiceError("Azure voice: this month's free limit (5 lakh letters) is used up. "
+                                  "Use 'Make with the old voice'.")
+        time.sleep(20 if ("429" in low or "too many" in low) else 3 * (attempt + 1))
+    raise AzureVoiceError(f"Azure voice could not be made ({last or 'no answer'}). "
+                          "Press Retry, or use 'Make with the old voice'.")
+
+
+AZURE_STATS_LOCK = threading.Lock()
+
+
+def azure_sentences(items, work):
+    """All the video's sentences in a few requests. items: [(text, voice, rate, pitch)].
+    Returns [(wav of that sentence, [(start, end, word)] from the sentence's start)]."""
+    batches, cur, chars = [], [], 0
+    for i, it in enumerate(items):
+        if cur and (len(cur) >= AZURE_BATCH_SENTENCES or chars + len(it[0]) > AZURE_BATCH_CHARS):
+            batches.append(cur)
+            cur, chars = [], 0
+        cur.append(i)
+        chars += len(it[0])
+    if cur:
+        batches.append(cur)
+    out = [None] * len(items)
+    t0 = time.time()
+    for b_no, idx in enumerate(batches):
+        whole = work / f"az_{b_no:03d}.wav"
+        marks, words = _azure_say([items[i] for i in idx], whole)
+        total = media_duration(whole)
+        for k, i in enumerate(idx):
+            a = marks[k]
+            b = marks[k + 1] if k + 1 < len(idx) else total
+            seg = work / f"az_{i:04d}.wav"
+            run(["ffmpeg", "-y", "-v", "error", "-i", whole, "-ss", f"{a:.3f}", "-to", f"{b:.3f}",
+                 "-c:a", "pcm_s16le", seg])
+            out[i] = (seg, [(s0 - a, e0 - a, w) for s0, e0, w in words if a - 0.01 <= s0 < b])
+        progress(f"Making the voice ({sum(1 for x in out if x)}/{len(items)})",
+                 5 + 30 * sum(1 for x in out if x) / max(1, len(items)))
+    with AZURE_STATS_LOCK:
+        AZURE_STATS["seconds"] += time.time() - t0
+    # a sentence that came back with too few words: once more on its own
+    for i, (text, *_rest) in enumerate(items):
+        seg, ws = out[i]
+        if len(ws) < 0.85 * len(text.split()):
+            log(f"sentence {i + 1}: Azure gave {len(ws)}/{len(text.split())} words, asking again on its own")
+            again = work / f"az_one_{i:04d}.wav"
+            _m, ws2 = _azure_say([items[i]], again)
+            if len(ws2) > len(ws):
+                out[i] = (again, ws2)
+    return out
 
 
 def tts_ai(text, voice, out_path, rate="+0%", pitch="+0Hz"):
@@ -1852,7 +1988,7 @@ def main():
             # one TTS call per sentence: exact sentence timing, natural tone inside the sentence
             done_n = [0]
 
-            def speak(i):
+            def edge_speak(i):
                 t = sentences[i]
                 raw = work / f"a{i:04d}.{'mp3' if sample is None else 'wav'}"
                 male_v, female_v, _f = LANGS[lang_of(job)]
@@ -1874,8 +2010,29 @@ def main():
                              5 + 30 * done_n[0] / max(1, len(sentences)))
                 return w, words
 
+            engine = voice_engine(job) if sample is None else "edge"
+            log(f"voice engine: {engine}")
+            azure_out = None
+            if engine == "azure":
+                items = []
+                for i, t in enumerate(sentences):
+                    if speakers:
+                        v, pitch = speaker_voice(job, sent_speaker[i], speakers)
+                    else:
+                        v, pitch = voice_name(job), "+0Hz"
+                    items.append((t, v, speech_rate(job), pitch))
+                azure_out = azure_sentences(items, work)
+                log(f"Azure: {AZURE_STATS['requests']} requests, {AZURE_STATS['chars']} letters, "
+                    f"{AZURE_STATS['seconds']:.1f} s")
+
+                def azure_speak(i):  # the Azure sentences are already made
+                    seg, words = azure_out[i]
+                    w = work / f"a{i:04d}_t.wav"
+                    trim_silence(seg, w)
+                    return w, words
             progress(f"Making the voice (0/{len(sentences)})", 5)
             workers = 1 if sample is not None else 3
+            speak = azure_speak if azure_out is not None else edge_speak
             with ThreadPoolExecutor(max_workers=workers) as ex:
                 spoken = list(ex.map(speak, range(len(sentences))))
             sent_wavs = [x[0] for x in spoken]
@@ -2030,6 +2187,7 @@ def main():
             storage, video_path = "github", gh_release_upload(out, title or job.get("title"))
         sb_update(status="done", progress=None, progress_pct=100, storage=storage, video_path=video_path,
                   size_bytes=size, duration_sec=round(total, 1))
+        save_metrics(job, total)
         log("DONE", storage)
         _notify("Video ready", (title or job.get("title") or "Your video is ready.")[:120])
         # the kit for "Edit scenes" is saved after the video is ready, so the user does not wait for it
@@ -2041,6 +2199,24 @@ def main():
 
 
 _owner = {"user_id": None}
+_started = time.time()
+
+
+def save_metrics(job, total=None, failed=None, engine=None):
+    """What the video cost and how long it took (SQL 29, job_metrics). Never stops the video."""
+    try:
+        requests.post(f"{SUPABASE_URL}/rest/v1/job_metrics", headers=sb_headers({"Prefer": "return=minimal"}),
+                      timeout=20, json={
+                          "kind": "video", "job_id": VIDEO_ID, "user_id": job.get("user_id"),
+                          "engine": engine or (voice_engine(job) if job.get("voice") in ("ai_male", "ai_female")
+                                               else job.get("voice")),
+                          "chars": AZURE_STATS["chars"], "requests": AZURE_STATS["requests"],
+                          "seconds": round(time.time() - _started, 1),
+                          "detail": {"voice_seconds": round(AZURE_STATS["seconds"], 1),
+                                     "video_seconds": round(total, 1) if total else None,
+                                     "format": job.get("format"), "failed": failed}})
+    except Exception as e:  # noqa: BLE001
+        log("metrics not saved:", type(e).__name__)
 
 
 def _notify(title, body):
@@ -2062,7 +2238,11 @@ if __name__ == "__main__":
         msg = str(e)
         log("FAILED:", msg)
         try:
-            sb_update(status="error", progress=None, error="Error: " + msg[-400:])
+            # Azure's own message, so the app can offer "Make with the old voice"
+            sb_update(status="error", progress=None,
+                      error=(msg[-400:] if isinstance(e, AzureVoiceError) else "Error: " + msg[-400:]))
+            if AZURE_STATS["requests"] or isinstance(e, AzureVoiceError):
+                save_metrics({"user_id": _owner["user_id"]}, None, msg[-120:], engine="azure")
         except Exception:  # noqa: BLE001
             pass
         _notify("Video failed", "Open the app to see the reason and retry.")

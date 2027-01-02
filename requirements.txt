@@ -1,5 +1,6 @@
 yt-dlp[default]
 requests
 edge-tts
+azure-cognitiveservices-speech
 pywebpush
 Pillow

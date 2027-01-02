@@ -41,7 +41,7 @@ MODEL_CANDIDATES = [
         # order from measured speed (Dec 2026): flash-latest was often the slowest / busiest
         "gemini-3-flash-preview",
         "gemini-3.6-flash",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash",   # gemini-2.5-flash was retired by Google (404 "no longer available", Jan 2027)
         "gemini-flash-latest",
     ]
     if m
@@ -280,9 +280,10 @@ FAST_TEXT_MODELS = [
     for m in [
         (os.environ.get("GEMINI_MODEL") or "").strip(),
         "gemini-flash-lite-latest",
-        "gemini-2.5-flash-lite",
+        "gemini-3.5-flash-lite",    # the 2.5 models were retired by Google (Jan 2027)
+        "gemini-3.1-flash-lite",
+        "gemini-3-flash-preview",
         "gemini-flash-latest",
-        "gemini-2.5-flash",
     ]
     if m
 ]

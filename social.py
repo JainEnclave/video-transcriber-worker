@@ -42,7 +42,7 @@ MODELS = [
         (os.environ.get("GEMINI_MODEL") or "").strip(),
         "gemini-3-flash-preview",
         "gemini-3.6-flash",
-        "gemini-2.5-flash",
+        "gemini-3.5-flash",   # gemini-2.5-flash was retired by Google (404 "no longer available", Jan 2027)
         "gemini-flash-latest",
     ]
     if m
